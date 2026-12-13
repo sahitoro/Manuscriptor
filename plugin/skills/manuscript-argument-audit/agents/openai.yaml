@@ -1,0 +1,4 @@
+interface:
+  display_name: "Manuscript Argument & Structure Audit"
+  short_description: "Audit IMRAD argument coherence, paragraph logic, repetition, and contradictions"
+  default_prompt: "Use $manuscript-argument-audit to audit this manuscript's governing proposition, cross-section alignment, paragraph logic, contradictions, and repetition before sentence-level editing."

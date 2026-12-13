@@ -1,0 +1,5 @@
+{
+  "name": "manuscriptor",
+  "version": "0.1.0",
+  "description": "Manuscriptor エディタから呼ぶ論文執筆スキル。日本語の原稿を学術英語に訳す・英文を推敲する。"
+}

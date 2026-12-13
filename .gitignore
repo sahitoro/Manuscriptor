@@ -1,0 +1,21 @@
+node_modules/
+out/
+dist/
+release/
+
+# Jade の写し（scripts/setup-jade.mjs が取ってくる。MIT。追跡しない）
+reference/
+
+# jade-napi のビルド物（npm run setup:jade で作る）
+native/*.node
+
+# exFAT などで macOS が作る AppleDouble と、Finder の物
+._*
+.DS_Store
+
+*.log
+.env
+.env.*
+
+# tsc -b の記録
+*.tsbuildinfo
