@@ -35,7 +35,7 @@
 - [x] 引用: BibTeX / CSL JSON を読み、`[@key]` を補完する。文献に無いキーに波線（2026-12-13）
 - [ ] 引用: Zotero との連携、DOI から文献を足す
 - [x] 本文と SI の整合チェック（⌘⇧L）: 化合物ごとの収率の食い違い、NMR・HRMS の書き漏れ、片方にだけある化合物（2026-12-13）
-- [x] 出力: Pandoc で docx・LaTeX・PDF へ（⌘⇧X）。CSL と参照 docx を選べる。docx では \ce を Unicode に直す（2026-12-13。Pandoc 3.14 で docx・tex を書き出して確かめた。PDF は LaTeX が無いので未確認）
+- [x] 出力: Pandoc で docx・LaTeX・PDF へ（⌘⇧X）。CSL と参照 docx を選べる。docx では \ce を Unicode に直す（2026-12-13。Pandoc 3.14 で docx・tex、tectonic 0.17 で PDF（日本語を含む）を書き出して確かめた）
 - [ ] 履歴: エージェントが入れた変更の記録と、版の比べ（jade-core の `history` を使えるか調べる）
 
 ## 守り

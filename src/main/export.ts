@@ -208,8 +208,9 @@ export function buildPandocArgs(o: PandocArgsInput): string[] {
   if (o.format === 'latex') a.push('--standalone')
   if (o.format === 'pdf' && o.pdfEngine) {
     a.push(`--pdf-engine=${o.pdfEngine}`)
-    // xelatex は日本語が残っていても落ちにくいように、日本語の字体を指定する（macOS）
-    if (/(^|[\\/])xelatex(\.exe)?$/.test(o.pdfEngine) && process.platform === 'darwin') {
+    // 日本語の字体を指定する（macOS）。指定しないと、tectonic などは日本語を黙って落とす（2026-12-13 に確かめた）。
+    // tectonic は xetex と同じ系統なので xeCJK、lualatex は luatexja で、どちらも CJKmainfont で効く
+    if (/(^|[\\/])(xelatex|lualatex|tectonic)(\.exe)?$/.test(o.pdfEngine) && process.platform === 'darwin') {
       a.push('-V', 'CJKmainfont=Hiragino Mincho ProN')
     }
   }
