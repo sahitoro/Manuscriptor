@@ -20,6 +20,7 @@ const MARKDOWN = /\.(md|markdown)$/i
 const WATCH_INTERVAL_MS = 400
 
 export class Workspace {
+  onSaved?: (root: string, file: string, before: string | null, text: string) => void
   root: string | null = null
   private files: FileEntry[] = []
   private vault: JadeVault | null = null
@@ -128,14 +129,16 @@ export class Workspace {
    */
   async write(file: string, text: string, base: string | null = null): Promise<WriteResult> {
     const abs = this.inside(file)
+    const root = this.requireRoot()
+    const disk = await fsp.readFile(abs, 'utf8').catch(() => null)
     if (base !== null) {
-      const disk = await fsp.readFile(abs, 'utf8').catch(() => null)
       if (disk !== null && disk !== base && disk !== text) return { ok: false, conflict: disk }
     }
     const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.manuscriptor-${process.pid}.tmp`)
     try {
       await fsp.writeFile(tmp, text, 'utf8')
       await fsp.rename(tmp, abs)
+      this.onSaved?.(root, abs, disk, text)
       // 書き込みが成功してから known を更新する（失敗時に外部変更検知が狂わないように）
       if (abs === this.watched) this.known = text
       this.vaultStale = true
@@ -149,19 +152,16 @@ export class Workspace {
   /** 終了直前（beforeunload 等）の同期保存 */
   writeSync(file: string, text: string, base: string | null = null): WriteResult {
     const abs = this.inside(file)
+    let disk: string | null = null
+    try { disk = fs.readFileSync(abs, 'utf8') } catch { disk = null }
     if (base !== null) {
-      let disk: string | null = null
-      try {
-        disk = fs.readFileSync(abs, 'utf8')
-      } catch {
-        disk = null
-      }
       if (disk !== null && disk !== base && disk !== text) return { ok: false, conflict: disk }
     }
     const tmp = path.join(path.dirname(abs), `.${path.basename(abs)}.manuscriptor-${process.pid}.tmp`)
     try {
       fs.writeFileSync(tmp, text, 'utf8')
       fs.renameSync(tmp, abs)
+      this.onSaved?.(this.requireRoot(), abs, disk, text)
       if (abs === this.watched) this.known = text
       this.vaultStale = true
       return { ok: true }

@@ -7,6 +7,8 @@ export type ManuscriptAction =
   | 'table'
   | 'reference'
   | 'equation'
+  | 'chemistry'
+  | 'history'
   | 'xref'
   | 'image'
   | 'bold'
@@ -14,6 +16,7 @@ export type ManuscriptAction =
 
 interface Props {
   disabled: boolean
+  hasFile: boolean
   onAction: (action: ManuscriptAction) => void
 }
 
@@ -77,6 +80,10 @@ const ITEMS: Item[] = [
     ])
   },
   {
+    action: 'chemistry', label: '構造式', title: 'ReShiki で構造式を作成・編集', group: 1,
+    icon: svg(<path d="M8 1 14 4.5V11.5L8 15 2 11.5V4.5Z M4 6v4 M7 12l4-2 M7 4l4 2" />)
+  },
+  {
     action: 'equation',
     label: '数式',
     title: '数式エディタを開く',
@@ -120,10 +127,14 @@ const ITEMS: Item[] = [
     title: '斜体（選択範囲）',
     group: 2,
     icon: svg([<path key="a" d="M6.5 3h5M4.5 13h5M9.6 3L6.4 13" />])
+  },
+  {
+    action: 'history', label: '履歴', title: '編集履歴を確認・復元', group: 3,
+    icon: svg(<path d="M2 3v4h4 M2 7a6 6 0 1 1 1 5 M8 4v4l3 2" />)
   }
 ]
 
-export default function ManuscriptToolbar({ disabled, onAction }: Props): ReactElement {
+export default function ManuscriptToolbar({ disabled, hasFile, onAction }: Props): ReactElement {
   const rootRef = useRef<HTMLDivElement>(null)
 
   // Keep the editor's selection/focus: never let the button take focus on pointer press.
@@ -152,7 +163,7 @@ export default function ManuscriptToolbar({ disabled, onAction }: Props): ReactE
       className="mt-bar"
       role="toolbar"
       aria-label="原稿ツールバー"
-      aria-disabled={disabled || undefined}
+      aria-disabled={!hasFile || undefined}
       onKeyDown={onKeyDown}
     >
       {ITEMS.map((it, i) => (
@@ -163,7 +174,7 @@ export default function ManuscriptToolbar({ disabled, onAction }: Props): ReactE
           <button
             type="button"
             className={`mt-btn mt-${it.action}`}
-            disabled={disabled}
+            disabled={it.action === 'history' ? !hasFile : disabled}
             title={it.title}
             aria-label={it.title}
             onMouseDown={keepSelection}

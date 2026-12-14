@@ -1019,6 +1019,7 @@ export function App() {
         <span className="brand">Manuscriptor</span>
         {fileRel && <span className="crumb">{fileRel}</span>}
         <WritingTools key={current ?? ''} file={current ?? ''} getView={() => editor.current?.getView()}
+          save={() => now.current.save === 'saved' ? Promise.resolve(true) : saveNow().then(r => r === 'ok')}
           cites={citeList.entries} refs={xrefEntries} flash={flash} />
         <span className="spacer" />
         <button className={panelOpen ? 'toggle on' : 'toggle'} onClick={() => setPanelOpen((o) => !o)} title={mod('J')}>

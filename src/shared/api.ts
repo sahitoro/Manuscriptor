@@ -73,6 +73,10 @@ export interface ManuscriptorApi {
     watch(file: string): void
     onChanged(cb: (file: string, text: string) => void): Unsubscribe
     /** ドラッグ＆ドロップされた File オブジェクトから OS の絶対パスを取得する */
+    history(file: string): Promise<{ entries: { id: string; time: number }[]; error?: string }>
+    version(file: string, id: string): Promise<string>
+    onHistoryError(cb: (message: string) => void): () => void
+    chemistry(file: string, action: 'launch' | 'load' | 'smiles' | 'refresh' | 'insert', input?: string): Promise<{ png?: string; token?: string; link?: string; smiles?: string }>
     pathForFile(file: File): string
   }
   agents: {

@@ -5,9 +5,11 @@ import type { CiteEntry } from '../../../shared/types'
 import type { XrefEntry } from '../../../shared/xref'
 import { findMath } from '../editor/math'
 import EquationEditor from './EquationEditor'
+import DocumentDialog from './DocumentDialog'
 import ManuscriptToolbar, { type ManuscriptAction } from './ManuscriptToolbar'
 
 interface Props {
+  save: () => Promise<boolean>
   file: string
   getView: () => EditorView | null | undefined
   cites: CiteEntry[]
@@ -15,7 +17,9 @@ interface Props {
   flash: (message: string) => void
 }
 
-export default function WritingTools({ file, getView, cites, refs, flash }: Props) {
+export default function WritingTools({ file, getView, cites, refs, flash, save }: Props) {
+  const [tool, setTool] = useState<{mode: 'history' | 'chemistry'; source: string} | null>(null)
+  useEffect(() => window.manuscriptor.file.onHistoryError(flash), [flash])
   const [equation, setEquation] = useState<{tex: string; display: boolean} | null>(null)
   const [picker, setPicker] = useState<'reference' | 'xref' | null>(null)
   const [query, setQuery] = useState('')
@@ -27,6 +31,7 @@ export default function WritingTools({ file, getView, cites, refs, flash }: Prop
   function close() {
     dialog.current?.close()
     setEquation(null)
+    setTool(null)
     setPicker(null)
     getView()?.focus()
   }
@@ -50,12 +55,27 @@ export default function WritingTools({ file, getView, cites, refs, flash }: Prop
 
   function run(action: ManuscriptAction, pos?: number) {
     const view = getView()
-    if (!enabled || !view) return
+    if ((!enabled && action !== 'history') || !view) return
     const { doc, selection } = view.state
     const { from, to } = selection.main
     target.current = { doc, from, to }
     const selected = doc.sliceString(from, to)
-    if (action === 'equation') {
+    if (action === 'history') {
+      target.current = { doc, from: 0, to: doc.length }
+      void save().then(ok => {
+        if (ok) setTool({ mode: 'history', source: '' })
+        else flash('現在の変更を保存してから履歴を開いてください')
+      })
+    } else if (action === 'chemistry') {
+      const line = doc.lineAt(from)
+      const match = [...line.text.matchAll(/!\[構造式\]\((reshiki-[0-9a-f-]{36}\.[a-z]+)\.png\)/g)]
+        .find(m => line.from + m.index! <= from && to <= line.from + m.index! + m[0].length)
+      if (match) {
+        const start = line.from + match.index!
+        target.current = { doc, from: start, to: start + match[0].length }
+      }
+      setTool({ mode: 'chemistry', source: match?.[1] ?? '' })
+    } else if (action === 'equation') {
       const spans = findMath(doc.toString())
       const span = spans.find(s => pos !== undefined
         ? s.from === pos
@@ -105,7 +125,9 @@ export default function WritingTools({ file, getView, cites, refs, flash }: Prop
   ).filter(c => (c.label + ' ' + c.info).toLowerCase().includes(query.trim().toLowerCase()))
 
   return <>
-    <ManuscriptToolbar disabled={!enabled} onAction={run} />
+    <ManuscriptToolbar disabled={!enabled} hasFile={!!file} onAction={run} />
+    {tool && createPortal(<DocumentDialog {...tool} file={file} close={close}
+      apply={s => insert(s, tool.mode === 'history' ? 0 : s.length)} />, document.body)}
     <input hidden type="file" accept="image/*" ref={image} onChange={e => {
       const item = e.target.files?.[0]
       e.target.value = ''

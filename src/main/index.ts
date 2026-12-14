@@ -46,6 +46,8 @@ import { findSessionByText, findSessions, locateSession } from './sessions'
 import { extractBibtexBlock, findRawBibEntry, importCitation, listCitations, replaceBibEntry } from './bib'
 import { checkConsistency } from './consistency'
 import { Workspace } from './workspace'
+import { History } from './history'
+import { chemistry } from './chemistry'
 
 const isDev = !app.isPackaged && !!process.env.ELECTRON_RENDERER_URL
 
@@ -171,6 +173,10 @@ function launchContext(agentId: AgentId, cwd: string, resume?: LaunchContext['re
 }
 
 const closingTerminals = new Set<Promise<void>>()
+const history = new History(path.join(app.getPath('userData'), 'history'), message => {
+  if (win && !win.isDestroyed()) win.webContents.send('history:error', message)
+})
+workspace.onSaved = history.record.bind(history)
 
 function stopAgent(): void {
   if (!agent) return
@@ -616,6 +622,9 @@ function registerIpc(): void {
   ipcMain.on('workspace:openExternal', (_e, file: string) => void shell.openPath(workspace.inside(file)))
 
   ipcMain.handle('file:read', (_e, file: string) => workspace.read(file))
+  ipcMain.handle('history:list', (_, file) => history.list(workspace.root!, workspace.inside(file)))
+  ipcMain.handle('history:read', (_, file, id) => history.read(workspace.root!, workspace.inside(file), id))
+  ipcMain.handle('file:chemistry', (_, file, action, input) => chemistry(workspace.inside(file), action, input))
   ipcMain.handle('file:write', (_e, file: string, text: string, base: string | null) => workspace.write(file, text, base))
   ipcMain.on('file:writeSync', (e, file: string, text: string, base: string | null) => {
     try {
@@ -840,9 +849,9 @@ app.on('before-quit', () => {
 app.on('will-quit', (event) => {
   stopAgent()
   // 切り替え直後の古い端末も含め、ネイティブ側からの終了通知を受け取ってから Electron を終了する。
-  if (closingTerminals.size) {
+  if (closingTerminals.size || history.pending) {
     event.preventDefault()
-    void Promise.all(closingTerminals).then(() => app.quit())
+    void Promise.all([...closingTerminals, history.queue]).then(() => app.quit())
     return
   }
   handoff?.dispose()

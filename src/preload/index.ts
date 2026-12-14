@@ -37,6 +37,10 @@ const api: ManuscriptorApi = {
     writeSync: (file, text, base) => Boolean(ipcRenderer.sendSync('file:writeSync', file, text, base)),
     watch: (file) => ipcRenderer.send('file:watch', file),
     onChanged: (cb) => on('file:changed', cb),
+    history: file => ipcRenderer.invoke('history:list', file),
+    version: (file, id) => ipcRenderer.invoke('history:read', file, id),
+    onHistoryError: cb => on('history:error', cb),
+    chemistry: (file, action, input) => ipcRenderer.invoke('file:chemistry', file, action, input),
     pathForFile: (file) => webUtils.getPathForFile(file)
   },
   agents: {
