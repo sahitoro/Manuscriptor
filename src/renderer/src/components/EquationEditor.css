@@ -1,0 +1,297 @@
+/* 数式エディタ（EquationEditor.tsx）だけの見た目。色は styles.css の変数を使う */
+
+.eqe-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 8vh 16px 16px;
+  background: rgba(20, 16, 12, 0.32);
+  animation: eqe-fade 0.12s ease-out;
+}
+
+.eqe-dialog {
+  width: min(720px, 100%);
+  max-height: 84vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px 14px;
+  background: var(--card);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  font-family: var(--ui);
+  font-size: 13px;
+  animation: eqe-rise 0.14s ease-out;
+}
+
+@keyframes eqe-fade {
+  from { opacity: 0; }
+}
+@keyframes eqe-rise {
+  from { opacity: 0; transform: translateY(6px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .eqe-backdrop, .eqe-dialog { animation: none; }
+}
+
+.eqe-dialog button:focus-visible,
+.eqe-dialog textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* 見出し */
+.eqe-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.eqe-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  flex: 1;
+}
+.eqe-mode {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--sidebar);
+  border: 1px solid var(--border);
+}
+.eqe-mode button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 12px;
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+.eqe-mode button.on {
+  background: var(--card);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.eqe-x {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.eqe-x:hover { background: var(--hover); color: var(--fg); }
+
+/* 仕上がり */
+.eqe-preview {
+  min-height: 84px;
+  max-height: 34vh;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 14px 18px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-family: var(--writing);
+  font-size: 17px;
+}
+.eqe-preview.display { justify-content: center; }
+.eqe-preview.display .katex-display { margin: 0; }
+.eqe-preview .eqe-render { max-width: 100%; transition: opacity 0.12s; }
+.eqe-preview.stale .eqe-render { opacity: 0.35; }
+.eqe-preview .katex { font-size: 1.25em; }
+.eqe-hint {
+  margin: 0;
+  color: var(--faint);
+  font-family: var(--ui);
+  font-size: 13px;
+}
+.eqe-status {
+  margin: -4px 2px 0;
+  min-height: 1.4em;
+  font-size: 12px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.eqe-status.err { color: #b0533a; }
+
+/* パレット */
+.eqe-palette {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.eqe-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 4px 6px 0;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+}
+.eqe-tabs button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 12px 7px;
+  font: inherit;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+  position: relative;
+}
+.eqe-tabs button:hover { color: var(--fg); }
+.eqe-tabs button.on {
+  color: var(--fg);
+  background: var(--card);
+  font-weight: 600;
+}
+.eqe-tabs button.on::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.eqe-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
+  gap: 4px;
+  padding: 8px;
+  max-height: 172px;
+  overflow: auto;
+  background: var(--card);
+}
+.eqe-grid.wide { grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); }
+.eqe-sym {
+  height: 40px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  font-size: 14px;
+}
+.eqe-grid.wide .eqe-sym { height: 48px; }
+.eqe-sym:hover {
+  background: var(--hover);
+  border-color: var(--border);
+}
+.eqe-sym:active { background: var(--pending); }
+.eqe-sym .katex { font-size: 1em; white-space: nowrap; }
+.eqe-grid.wide .eqe-sym .katex { font-size: 0.82em; }
+.eqe-sym code { font-family: var(--mono); font-size: 11px; color: var(--code); }
+
+/* TeX 入力 */
+.eqe-label {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 2px 2px -4px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.eqe-label span {
+  font-weight: 400;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+.eqe-src {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 52px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 14px;
+  line-height: 1.55;
+  tab-size: 2;
+}
+.eqe-src:focus { border-color: var(--accent); }
+.eqe-src::placeholder { color: var(--faint); }
+
+.eqe-samples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--faint);
+}
+.eqe-samples button {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+.eqe-samples button:hover { color: var(--fg); background: var(--hover); }
+
+/* 下 */
+.eqe-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.eqe-keys {
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+.eqe-keys kbd {
+  font-family: var(--ui);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+}
+.eqe-btn {
+  padding: 7px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+.eqe-btn:hover { background: var(--hover); }
+.eqe-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.eqe-btn.primary:hover { filter: brightness(1.06); }
+.eqe-btn:disabled { opacity: 0.45; cursor: default; filter: none; }

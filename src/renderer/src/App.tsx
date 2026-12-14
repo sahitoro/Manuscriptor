@@ -1,3 +1,4 @@
+import WritingTools from './components/WritingTools'
 import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
 import type {
   AgentId,
@@ -1017,6 +1018,8 @@ export function App() {
       <header className="topbar">
         <span className="brand">Manuscriptor</span>
         {fileRel && <span className="crumb">{fileRel}</span>}
+        <WritingTools key={current ?? ''} file={current ?? ''} getView={() => editor.current?.getView()}
+          cites={citeList.entries} refs={xrefEntries} flash={flash} />
         <span className="spacer" />
         <button className={panelOpen ? 'toggle on' : 'toggle'} onClick={() => setPanelOpen((o) => !o)} title={mod('J')}>
           {currentAgentLabel}

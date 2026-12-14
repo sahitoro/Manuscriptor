@@ -139,8 +139,15 @@ body.darwin .topbar {
   letter-spacing: 0.02em;
 }
 .crumb {
+  min-width: 0;
+  max-width: 18vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--muted);
 }
+.topbar > button, .brand { flex: none; }
+@media (max-width: 1120px) { .topbar .crumb { display: none; } }
 .save {
   font-size: 11px;
   color: var(--faint);

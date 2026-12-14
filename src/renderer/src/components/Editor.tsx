@@ -62,6 +62,7 @@ export interface EditorViewState {
 }
 
 export interface EditorHandle {
+  getView(): EditorView | null
   /** 本文を入れ替える（keepCursor ならカーソルの位置をなるべく残す。履歴は消える） */
   setDoc(text: string, restore?: boolean | EditorViewState): void
   getViewState(): EditorViewState
@@ -357,6 +358,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
   }, [])
 
   useImperativeHandle(ref, () => ({
+    getView: () => viewRef.current,
     setDoc(text, restore = false) {
       const view = viewRef.current
       if (!view) return

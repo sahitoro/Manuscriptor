@@ -39,9 +39,27 @@ class MathWidget extends WidgetType {
   eq(o: MathWidget): boolean {
     return o.tex === this.tex && o.display === this.display
   }
-  toDOM(): HTMLElement {
+  toDOM(view: EditorView): HTMLElement {
     const el = document.createElement(this.display ? 'div' : 'span')
     el.className = this.display ? 'cm-math cm-math-block' : 'cm-math'
+    el.title = 'ダブルクリックで数式を編集'
+    el.style.cursor = 'pointer'
+    el.onmousedown = (event) => {
+      if (event.button !== 0) return
+      const pos = view.posAtDOM(el)
+      const doc = view.state.doc
+      // The first click may reveal the source and remove this widget.
+      const edit = (next: MouseEvent) => {
+        if (next.detail !== 2 || next.button !== 0 || view.state.doc !== doc ||
+          Math.hypot(next.clientX - event.clientX, next.clientY - event.clientY) > 6) return
+        next.preventDefault()
+        next.stopPropagation()
+        view.dom.dispatchEvent(new CustomEvent('edit-equation', { bubbles: true, detail: pos }))
+      }
+      if (event.detail === 2) return edit(event)
+      view.dom.addEventListener('mousedown', edit, { capture: true, once: true })
+      setTimeout(() => view.dom.removeEventListener('mousedown', edit, true), 800)
+    }
     el.innerHTML = this.html // KaTeX の出力（trust: false）
     return el
   }

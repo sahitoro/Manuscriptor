@@ -324,7 +324,7 @@ function buildMenu(): void {
         ...(!isMac ? [{ type: 'separator' as const }, { role: 'quit' as const, label: '終了' }] : [])
       ]
     },
-    { role: 'editMenu' },
+    { role: 'editMenu', label: '編集' },
     {
       label: 'エージェント',
       submenu: [
@@ -362,8 +362,8 @@ function buildMenu(): void {
         }
       ]
     },
-    { role: 'viewMenu' },
-    { role: 'windowMenu' }
+    { role: 'viewMenu', label: '表示' },
+    { role: 'windowMenu', label: 'ウィンドウ' }
   ]
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
