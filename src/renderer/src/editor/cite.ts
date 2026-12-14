@@ -2,11 +2,12 @@
 // 文献は main の cite:list（.bib・CSL JSON）から読む。フォルダが変わったとき・窓に戻ったとき・
 // エディタに戻ったときに読み直す。文献ファイルが 1 つも無いときは、波線を出さない。
 
-import { autocompletion, type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
+import { type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
 import { syntaxTree } from '@codemirror/language'
 import { type EditorState, type Extension, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state'
 import { Decoration, type DecorationSet, EditorView, hoverTooltip, ViewPlugin, type ViewUpdate } from '@codemirror/view'
 import type { CiteEntry, CiteList } from '../../../shared/types'
+import { XREF_ID_RE } from '../../../shared/xref'
 
 const setCite = StateEffect.define<CiteList>()
 
@@ -51,7 +52,7 @@ export function filterEntries(entries: CiteEntry[], query: string): CiteEntry[] 
 
 // ---- 補完 ----
 
-function source(ctx: CompletionContext): CompletionResult | null {
+export function citeCompletion(ctx: CompletionContext): CompletionResult | null {
   const m = ctx.matchBefore(/@[^\s@[\]();,]*/)
   if (!m) return null
   // メールアドレス（abc@def）は引用にしない
@@ -106,7 +107,7 @@ function build(state: EditorState): DecorationSet {
   if (files === 0) return builder.finish()
   const known = new Set(entries.map((e) => e.key))
   for (const u of findCiteKeys(state.doc.toString())) {
-    if (known.has(u.key) || skip(state, u.from)) continue
+    if (known.has(u.key) || XREF_ID_RE.test(u.key) || skip(state, u.from)) continue
     builder.add(u.from, u.to, missingMark)
   }
   return builder.finish()
@@ -157,6 +158,9 @@ const loader = ViewPlugin.fromClass(
       const api = window.manuscriptor
       if (!api?.cite) return
       this.offs.push(api.workspace.onChanged(() => void this.load()))
+      const onUpdated = (): void => void this.load()
+      window.addEventListener('manuscriptor:cite-updated', onUpdated)
+      this.offs.push(() => window.removeEventListener('manuscriptor:cite-updated', onUpdated))
       void this.load()
     }
     async load(): Promise<void> {
@@ -204,6 +208,5 @@ export const cite: Extension = [
   missingField,
   missingTip,
   loader,
-  autocompletion({ override: [source], icons: false }),
   citeTheme
 ]

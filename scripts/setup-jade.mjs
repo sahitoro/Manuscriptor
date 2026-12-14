@@ -7,6 +7,7 @@
 
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanAppleDouble } from './clean-appledouble.mjs'
@@ -34,7 +35,7 @@ run('git', ['fetch', '--quiet', 'origin'], jadeDir)
 run('git', ['checkout', '--quiet', rev], jadeDir)
 
 // target は原稿と同じドライブ（exFAT など）に置くと遅いので、既定では OS の一時フォルダの下に置く
-const targetDir = process.env.CARGO_TARGET_DIR || path.join(fs.realpathSync(process.env.TMPDIR || '/tmp'), 'manuscriptor-jade-target')
+const targetDir = process.env.CARGO_TARGET_DIR || path.join(fs.realpathSync(os.tmpdir()), 'manuscriptor-jade-target')
 execFileSync('cargo', ['build', '--release', '-p', 'jade-napi'], {
   cwd: jadeDir,
   stdio: 'inherit',

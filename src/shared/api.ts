@@ -9,10 +9,14 @@ import type {
   AgentSessionState,
   AppSettings,
   AppState,
+  CiteFormattedEvent,
+  CiteImportInput,
+  CiteImportResult,
   CiteList,
   CandidatesInput,
   CandidatesStart,
   ContextMenuItem,
+  DocxImportResult,
   ExportCheck,
   ExportInput,
   ExportPickKind,
@@ -25,9 +29,13 @@ import type {
   WriteResult
 } from './types'
 
+import type { XrefFileInput } from './xref'
+
 type Unsubscribe = () => void
 
 export interface ManuscriptorApi {
+  /** 動作中の OS（'darwin' | 'win32' | 'linux' など） */
+  platform: string
   state: {
     get(): Promise<AppState>
   }
@@ -64,6 +72,8 @@ export interface ManuscriptorApi {
     writeSync(file: string, text: string, base: string | null): boolean
     watch(file: string): void
     onChanged(cb: (file: string, text: string) => void): Unsubscribe
+    /** ドラッグ＆ドロップされた File オブジェクトから OS の絶対パスを取得する */
+    pathForFile(file: File): string
   }
   agents: {
     list(): Promise<AgentInfo[]>
@@ -76,9 +86,12 @@ export interface ManuscriptorApi {
     /** 過去の会話を開く（fork なら分岐して開き、元の会話は変えない） */
     resume(session: SessionInfo, fork: boolean, cols: number, rows: number): Promise<AgentSessionState>
     write(data: string): void
+    message(text: string): Promise<void>
     resize(cols: number, rows: number): void
     /** 合図を待たずに、待っている依頼を送る */
     flush(): void
+    /** 未送信または直近の依頼を再送する */
+    resend(): Promise<boolean>
     /** 依頼の id を返す */
     request(input: AgentRequestInput): Promise<string>
     /** このファイルを扱った過去の会話（新しい順） */
@@ -123,6 +136,16 @@ export interface ManuscriptorApi {
   cite: {
     /** 原稿フォルダの文献（.bib・CSL JSON）の一覧 */
     list(): Promise<CiteList>
+    /** URL・DOI・PDF・.bib から文献を取り込み .bib に追記する */
+    import(input: CiteImportInput): Promise<CiteImportResult>
+    /** 指定キーの文献を AI エージェントに整形依頼する（依頼 id を返す） */
+    format(key: string): Promise<string>
+    /** AI による文献整形が完了し .bib が更新された通知 */
+    onFormatted(cb: (ev: CiteFormattedEvent) => void): Unsubscribe
+    /** 文献の DOI / URL をブラウザで開く */
+    openExternal(doiOrUrl: string): void
+    /** 文献の元ローカルファイル（PDF 等）を OS のアプリで開く */
+    openSourceFile(filePath: string): void
   }
   export: {
     /** Pandoc の有無と版、文献、前に選んだ CSL など */
@@ -135,6 +158,16 @@ export interface ManuscriptorApi {
     run(input: ExportInput): Promise<ExportResult>
     /** 書き出したファイルを Finder で表示する */
     reveal(output: string): void
+  }
+  docx: {
+    /** ダイアログで Word (.docx) を選んで Markdown に変換し、原稿フォルダへ保存する */
+    importDialog(): Promise<DocxImportResult>
+    /** 指定した Word (.docx) を Markdown に変換し、原稿フォルダへ保存する */
+    importFile(docxPath: string): Promise<DocxImportResult>
+  }
+  xref: {
+    /** 原稿フォルダの全 .md（本文＋SI）を返す（図表自動採番用） */
+    files(): Promise<XrefFileInput[]>
   }
   onMenu(cb: (cmd: MenuCommand) => void): Unsubscribe
 }

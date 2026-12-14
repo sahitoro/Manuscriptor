@@ -13,6 +13,7 @@ import {
   type ReactNode
 } from 'react'
 import type { ContextMenuItem, TreeNode, WorkspaceInfo } from '../../../shared/types'
+import { isMac, mod, revealLabel } from '../platform'
 
 const api = window.manuscriptor
 
@@ -30,7 +31,9 @@ interface Props {
   onCreated: (path: string, kind: 'file' | 'dir') => void
   onRenamed: (from: string, to: string) => void
   onTrashed: (path: string) => void
+  onImportDocx?: (path: string) => void
   onError: (message: string) => void
+  footer?: ReactNode
 }
 
 type Editing =
@@ -58,7 +61,7 @@ function loadExpanded(root: string): Set<string> {
 }
 
 export const Explorer = forwardRef<ExplorerHandle, Props>(function Explorer(
-  { ws, current, onOpenFile, onOpenFolder, onRefresh, onCreated, onRenamed, onTrashed, onError },
+  { ws, current, onOpenFile, onOpenFolder, onRefresh, onCreated, onRenamed, onTrashed, onImportDocx, onError, footer },
   ref
 ) {
   const [expanded, setExpanded] = useState<Set<string>>(() => loadExpanded(ws.root))
@@ -234,10 +237,12 @@ export const Explorer = forwardRef<ExplorerHandle, Props>(function Explorer(
       { id: 'new-dir', label: '新しいフォルダ…' }
     ]
     if (node) {
+      const isDocx = node.kind === 'file' && /\.docx$/i.test(node.name)
       items.push(
         { type: 'separator' },
+        ...(isDocx && onImportDocx ? [{ id: 'import-docx', label: 'Markdown に変換して開く（.docx → .md）' }] : []),
         ...(node.kind === 'file' && !node.editable ? [{ id: 'open-ext', label: 'ほかのアプリで開く' }] : []),
-        { id: 'reveal', label: 'Finder で表示' },
+        { id: 'reveal', label: revealLabel },
         { type: 'separator' },
         { id: 'copy-path', label: 'パスをコピー' },
         { id: 'copy-rel', label: '相対パスをコピー' },
@@ -246,13 +251,14 @@ export const Explorer = forwardRef<ExplorerHandle, Props>(function Explorer(
         { id: 'trash', label: 'ゴミ箱に入れる', accelerator: 'CmdOrCtrl+Backspace' }
       )
     } else {
-      items.push({ type: 'separator' }, { id: 'refresh', label: '読み直す' }, { id: 'reveal-root', label: 'Finder で表示' })
+      items.push({ type: 'separator' }, { id: 'refresh', label: '読み直す' }, { id: 'reveal-root', label: revealLabel })
     }
     const id = await api.ui.contextMenu(items)
     if (id === 'new-file') startCreate('file', node)
     else if (id === 'new-dir') startCreate('dir', node)
     else if (id === 'refresh') void onRefresh()
     else if (id === 'reveal-root') api.workspace.reveal(ws.root)
+    else if (node && id === 'import-docx') onImportDocx?.(node.path)
     else if (node && id === 'open-ext') api.workspace.openExternal(node.path)
     else if (node && id === 'reveal') api.workspace.reveal(node.path)
     else if (node && id === 'copy-path') void navigator.clipboard.writeText(node.path)
@@ -281,7 +287,7 @@ export const Explorer = forwardRef<ExplorerHandle, Props>(function Explorer(
       else if (node.rel.includes('/')) setFocused(parentOf(node.rel))
     } else if (e.key === 'Enter' && node) open(node)
     else if (e.key === 'F2' && node) setEditing({ mode: 'rename', node })
-    else if (e.key === 'Backspace' && e.metaKey && node) void trash(node)
+    else if ((isMac ? e.key === 'Backspace' && e.metaKey : e.key === 'Delete' || (e.key === 'Backspace' && e.ctrlKey)) && node) void trash(node)
     else return
     e.preventDefault()
   }
@@ -368,7 +374,7 @@ export const Explorer = forwardRef<ExplorerHandle, Props>(function Explorer(
           {ws.name}
         </button>
         <span className="ex-actions">
-          <IconButton title="新しいファイル（⌘N）" onClick={() => startCreate('file')} d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5L9.5 1.5ZM9.5 1.5V5H13M8 7.5v5M5.5 10h5" />
+          <IconButton title={`新しいファイル（${mod('N')}）`} onClick={() => startCreate('file')} d="M9.5 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5L9.5 1.5ZM9.5 1.5V5H13M8 7.5v5M5.5 10h5" />
           <IconButton title="新しいフォルダ" onClick={() => startCreate('dir')} d="M1.5 3.5a1 1 0 0 1 1-1h3.6l1.5 1.5h5.9a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-9ZM8 7v4.5M5.75 9.25h4.5" />
           <IconButton title="読み直す" onClick={() => void onRefresh()} d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" />
           <IconButton title="すべて閉じる" onClick={() => saveExpanded(new Set())} d="M3 4.5h10M3 8h10M3 11.5h10" />
@@ -416,6 +422,7 @@ export const Explorer = forwardRef<ExplorerHandle, Props>(function Explorer(
           {ws.errors.length > 0 && <div className="side-error">読めなかったもの: {ws.errors.slice(0, 3).join(' / ')}</div>}
         </div>
       )}
+      {footer}
     </nav>
   )
 })

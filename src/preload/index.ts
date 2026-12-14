@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import type { ManuscriptorApi } from '../shared/api'
 
 /** 受け取りを登録し、外す関数を返す */
@@ -9,6 +9,7 @@ function on<T extends unknown[]>(channel: string, cb: (...args: T) => void): () 
 }
 
 const api: ManuscriptorApi = {
+  platform: process.platform,
   state: {
     get: () => ipcRenderer.invoke('state:get')
   },
@@ -35,7 +36,8 @@ const api: ManuscriptorApi = {
     write: (file, text, base) => ipcRenderer.invoke('file:write', file, text, base),
     writeSync: (file, text, base) => Boolean(ipcRenderer.sendSync('file:writeSync', file, text, base)),
     watch: (file) => ipcRenderer.send('file:watch', file),
-    onChanged: (cb) => on('file:changed', cb)
+    onChanged: (cb) => on('file:changed', cb),
+    pathForFile: (file) => webUtils.getPathForFile(file)
   },
   agents: {
     list: () => ipcRenderer.invoke('agents:list')
@@ -46,8 +48,10 @@ const api: ManuscriptorApi = {
     newChat: (cols, rows) => ipcRenderer.invoke('agent:newChat', cols, rows),
     resume: (session, fork, cols, rows) => ipcRenderer.invoke('agent:resume', session, fork, cols, rows),
     write: (data) => ipcRenderer.send('agent:write', data),
+    message: (text) => ipcRenderer.invoke('agent:message', text),
     resize: (cols, rows) => ipcRenderer.send('agent:resize', cols, rows),
     flush: () => ipcRenderer.send('agent:flush'),
+    resend: () => ipcRenderer.invoke('agent:resend'),
     request: (input) => ipcRenderer.invoke('agent:request', input),
     sessions: (file) => ipcRenderer.invoke('agent:sessions', file),
     candidates: (input) => ipcRenderer.invoke('agent:candidates', input),
@@ -74,7 +78,12 @@ const api: ManuscriptorApi = {
     check: () => ipcRenderer.invoke('consistency:check')
   },
   cite: {
-    list: () => ipcRenderer.invoke('cite:list')
+    list: () => ipcRenderer.invoke('cite:list'),
+    import: (input) => ipcRenderer.invoke('cite:import', input),
+    format: (key) => ipcRenderer.invoke('cite:format', key),
+    onFormatted: (cb) => on('cite:formatted', cb),
+    openExternal: (doiOrUrl) => ipcRenderer.send('cite:openExternal', doiOrUrl),
+    openSourceFile: (filePath) => ipcRenderer.send('cite:openSourceFile', filePath)
   },
   export: {
     check: (file) => ipcRenderer.invoke('export:check', file),
@@ -82,6 +91,13 @@ const api: ManuscriptorApi = {
     clear: (kind) => ipcRenderer.invoke('export:clear', kind),
     run: (input) => ipcRenderer.invoke('export:run', input),
     reveal: (output) => ipcRenderer.send('export:reveal', output)
+  },
+  docx: {
+    importDialog: () => ipcRenderer.invoke('docx:importDialog'),
+    importFile: (docxPath) => ipcRenderer.invoke('docx:importFile', docxPath)
+  },
+  xref: {
+    files: () => ipcRenderer.invoke('xref:files')
   },
   onMenu: (cb) => on('menu', cb)
 }

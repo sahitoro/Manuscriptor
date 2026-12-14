@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ExportCheck, ExportFormat } from '../../../shared/types'
+import { revealLabel } from '../platform'
 
 const api = window.manuscriptor
 
@@ -190,7 +191,7 @@ export function ExportDialog({ file, beforeRun, onClose }: Props) {
             {done && (
               <div className="exp-done">
                 書き出しました: <span className="exp-path">{baseName(done)}</span>
-                <button onClick={() => api.export.reveal(done)}>Finder で表示</button>
+                <button onClick={() => api.export.reveal(done)}>{revealLabel}</button>
               </div>
             )}
 

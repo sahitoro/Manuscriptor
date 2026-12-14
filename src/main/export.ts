@@ -6,22 +6,34 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { ExportCheck, ExportFormat, ExportResult } from '../shared/types'
-import { loginPath } from './agents'
+import { collectCrossRefs, resolveCrossRefsForExport, type XrefFileInput } from '../shared/xref'
+import { loginPath, withPath } from './agents'
 
 const isWin = process.platform === 'win32'
 
 // ---- Pandoc と LaTeX を探す ----
 
-/** ログインシェルの PATH に加えて、Finder から起こしても見えるように、よくある場所も見る */
-const EXTRA_DIRS = [
-  '/opt/homebrew/bin',
-  '/usr/local/bin',
-  '/Library/TeX/texbin',
-  '/usr/local/texlive/2025/bin/universal-darwin',
-  '/usr/local/texlive/2024/bin/universal-darwin',
-  path.join(os.homedir(), '.cargo', 'bin'),
-  path.join(os.homedir(), '.local', 'bin')
-]
+/** ログインシェルの PATH に加えて、GUI から起こしても見えるように、よくある場所も見る */
+const EXTRA_DIRS = isWin
+  ? [
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Pandoc'),
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'Pandoc'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'MiKTeX', 'miktex', 'bin', 'x64'),
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'MiKTeX', 'miktex', 'bin', 'x64'),
+      'C:\\texlive\\2025\\bin\\windows',
+      'C:\\texlive\\2024\\bin\\windows',
+      path.join(os.homedir(), '.cargo', 'bin'),
+      path.join(os.homedir(), '.local', 'bin')
+    ].filter((d): d is string => !!d)
+  : [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/Library/TeX/texbin',
+      '/usr/local/texlive/2025/bin/universal-darwin',
+      '/usr/local/texlive/2024/bin/universal-darwin',
+      path.join(os.homedir(), '.cargo', 'bin'),
+      path.join(os.homedir(), '.local', 'bin')
+    ]
 
 async function searchDirs(): Promise<string[]> {
   const p = await loginPath()
@@ -61,7 +73,7 @@ export async function findTools(): Promise<Tools> {
   const pandocPath = which('pandoc', dirs)
   let pandoc: Tools['pandoc'] = null
   if (pandocPath) {
-    const out = await run(pandocPath, ['--version'], { timeout: 10000, env: { ...process.env, PATH: pathVar } }).catch(() => '')
+    const out = await run(pandocPath, ['--version'], { timeout: 10000, env: withPath(process.env, pathVar) }).catch(() => '')
     const m = /pandoc(?:\.exe)?\s+(\S+)/i.exec(out)
     pandoc = { path: pandocPath, version: m?.[1] ?? '' }
   }
@@ -106,10 +118,12 @@ export function lastLines(text: string, n: number): string {
 
 // ---- 入れ方の案内（Pandoc・LaTeX が無いとき）----
 
-export const PANDOC_MISSING =
-  'Pandoc が見つかりません。`brew install pandoc`（または https://pandoc.org/installing.html）で入れてください。'
-export const LATEX_MISSING =
-  'PDF には LaTeX も要ります（例: `brew install --cask mactex-no-gui` か `brew install tectonic`）。入れたあと、アプリを起こし直してください。'
+export const PANDOC_MISSING = isWin
+  ? 'Pandoc が見つかりません。`winget install JohnMacFarlane.Pandoc`（または https://pandoc.org/installing.html）で入れてください。'
+  : 'Pandoc が見つかりません。`brew install pandoc`（または https://pandoc.org/installing.html）で入れてください。'
+export const LATEX_MISSING = isWin
+  ? 'PDF には LaTeX も要ります（例: `winget install MiKTeX.MiKTeX` か TeX Live / Tectonic）。入れたあと、アプリを起こし直してください。'
+  : 'PDF には LaTeX も要ります（例: `brew install --cask mactex-no-gui` か `brew install tectonic`）。入れたあと、アプリを起こし直してください。'
 
 /** 書き出せない理由（書き出せるなら null） */
 export function missingMessage(format: ExportFormat, hasPandoc: boolean, hasLatex: boolean): string | null {
@@ -208,10 +222,11 @@ export function buildPandocArgs(o: PandocArgsInput): string[] {
   if (o.format === 'latex') a.push('--standalone')
   if (o.format === 'pdf' && o.pdfEngine) {
     a.push(`--pdf-engine=${o.pdfEngine}`)
-    // 日本語の字体を指定する（macOS）。指定しないと、tectonic などは日本語を黙って落とす（2026-12-13 に確かめた）。
+    // 日本語の字体を指定する。指定しないと、tectonic などは日本語を黙って落とす（2026-12-13 に確かめた）。
     // tectonic は xetex と同じ系統なので xeCJK、lualatex は luatexja で、どちらも CJKmainfont で効く
-    if (/(^|[\\/])(xelatex|lualatex|tectonic)(\.exe)?$/.test(o.pdfEngine) && process.platform === 'darwin') {
-      a.push('-V', 'CJKmainfont=Hiragino Mincho ProN')
+    if (/(^|[\\/])(xelatex|lualatex|tectonic)(\.exe)?$/i.test(o.pdfEngine)) {
+      if (process.platform === 'darwin') a.push('-V', 'CJKmainfont=Hiragino Mincho ProN')
+      else if (process.platform === 'win32') a.push('-V', 'CJKmainfont=Yu Mincho')
     }
   }
   if ((o.format === 'latex' || o.format === 'pdf') && o.headerFile) a.push('--include-in-header', o.headerFile)
@@ -445,6 +460,8 @@ export interface RunExportInput {
   output: string
   csl: string | null
   referenceDoc: string | null
+  /** ワークスペース内の全 .md（本文＋SI の図表自動採番用） */
+  workspaceFiles?: XrefFileInput[]
 }
 
 /** 書き出す。原稿は読むだけで、書き換えない */
@@ -464,6 +481,10 @@ export async function runExport(inp: RunExportInput, tools: Tools): Promise<Expo
   const ref = inp.referenceDoc && isFileSync(inp.referenceDoc) ? inp.referenceDoc : null
   const citations = decideCitations(md, findBibliography(inp.file, inp.root), csl)
   const dir = path.dirname(inp.file)
+  const activeRel = inp.root ? path.relative(inp.root, inp.file).split(path.sep).join('/') : path.basename(inp.file)
+  const xrefSources = inp.workspaceFiles?.length ? inp.workspaceFiles : [{ rel: activeRel, text: md }]
+  const { byId } = collectCrossRefs(xrefSources, activeRel)
+  const resolvedMd = byId.size > 0 ? resolveCrossRefsForExport(md, byId, inp.format) : md
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'manuscriptor-export-'))
   try {
@@ -472,8 +493,12 @@ export async function runExport(inp: RunExportInput, tools: Tools): Promise<Expo
     if (inp.format === 'docx') {
       // 前処理は一時フォルダの写しで行う（図などの相対パスは --resource-path で原稿のフォルダから探す）
       input = path.join(tmp, 'manuscript.md')
-      fs.writeFileSync(input, convertCeForDocx(md), 'utf8')
+      fs.writeFileSync(input, convertCeForDocx(resolvedMd), 'utf8')
     } else {
+      if (resolvedMd !== md) {
+        input = path.join(tmp, 'manuscript.md')
+        fs.writeFileSync(input, resolvedMd, 'utf8')
+      }
       headerFile = path.join(tmp, 'header.tex')
       fs.writeFileSync(headerFile, LATEX_HEADER, 'utf8')
     }
@@ -491,7 +516,7 @@ export async function runExport(inp: RunExportInput, tools: Tools): Promise<Expo
       await run(tools.pandoc.path, args, {
         timeout: inp.format === 'pdf' ? 180000 : 60000,
         cwd: dir,
-        env: { ...process.env, PATH: tools.pathVar }
+        env: withPath(process.env, tools.pathVar)
       })
     } catch (e) {
       const err = e as Error & { timedOut?: boolean }

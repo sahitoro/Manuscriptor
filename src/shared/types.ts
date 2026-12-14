@@ -1,5 +1,7 @@
 // main・preload・renderer で共有する型。IPC で受け渡すものは、ここに書く。
 
+import type { AgentEfforts, AgentModels, Effort } from './effort'
+
 /** 原稿フォルダの中の、エディタで開けるファイル（検索の対象） */
 export interface FileEntry {
   /** 絶対パス */
@@ -55,8 +57,19 @@ export interface SearchResult {
 /** 右のパネルで動かすエージェント CLI */
 export type AgentId = 'claude' | 'codex' | 'antigravity' | 'custom'
 
+export interface AgentModelOption {
+  id: string
+  label: string
+  efforts?: Effort[]
+  defaultEffort?: string
+}
+
 export interface AgentInfo {
   id: AgentId
+  /** ローカルのモデル一覧と設定が一致した場合の既定モデル情報 */
+  model?: { name: string; label?: string; efforts: Effort[]; configuredEffort?: string }
+  /** 選択可能なモデル一覧（CLI のカタログや代表エイリアス） */
+  models?: AgentModelOption[]
   label: string
   /** 起動コマンド */
   command: string
@@ -64,16 +77,18 @@ export interface AgentInfo {
   available: boolean
   /** 過去の会話を探して再開できるか */
   history: boolean
-  /** 起動の合図（フック）を受け取れるか。無ければ、最初の依頼は人が「送る」を押す */
+  /** 起動の合図（フック）を受け取れるか。無ければ、画面検知または人が「確認して送る」を押す */
   hooks: boolean
+  /** フックまたは画面出力から入力準備を自動検知できるか */
+  autoDetect?: boolean
 }
 
 /** エージェントに頼む仕事。plugin/skills の名前と対応 */
-export type AgentTask = 'translate' | 'materials-ja-en' | 'polish' | 'audit' | 'ask' | 'alternatives'
+export type AgentTask = 'translate' | 'materials-ja-en' | 'polish' | 'audit' | 'ask' | 'alternatives' | 'format-bib'
 
 /** エディタからエージェントへの依頼 */
 export interface AgentRequestInput {
-  task: Exclude<AgentTask, 'alternatives'>
+  task: Exclude<AgentTask, 'alternatives' | 'format-bib'>
   /** 選んだ範囲のあるファイル（絶対パス） */
   file: string
   /** 選んだ文字 */
@@ -131,11 +146,25 @@ export type AgentStatus = 'stopped' | 'starting' | 'setup' | 'ready' | 'shell' |
 /** 今のパネルの会話 */
 export interface AgentSessionState {
   agent: AgentId
+  /** 現在の実効モデル（CLI の表示から検出できればそれで更新、未検出なら起動時指定） */
+  model?: string
+  /** 現在の実効推論強さ（CLI の表示から検出できればそれで更新、未検出なら起動時指定） */
+  effort?: Effort
+  /** この端末の起動時に指定したモデル（空文字は CLI 既定） */
+  configuredModel?: string
+  /** この端末の起動時に指定した強さ */
+  configuredEffort?: Effort
   status: AgentStatus
+  /** setup 状態で止まっている理由（自動検知した確認画面など） */
+  setupReason?: string
   /** 会話の id（Claude はフックで分かる。分からなければ null） */
   sessionId: string | null
   /** 送信待ち（まだエージェントに打ち込んでいない）依頼の数 */
   queued?: number
+  /** 送信途中で失敗・中断した未送信依頼があるか */
+  sendError?: boolean
+  /** 未送信または直近送信済みの依頼を再送できるか */
+  canResend?: boolean
 }
 
 /** 過去の会話 */
@@ -188,10 +217,12 @@ export interface CandidatesInput {
 /**
  * 候補の頼み方の結果。
  * - history: 元の会話が見つかり、その続き（分岐）で候補を作っている。結果は onResult で届く
- * - none: 元の会話が見つからない。新しい会話を始めるかを人に聞く
+ * - direct: 元の会話が無くても、裏で単発実行して候補を作っている。結果は onResult で届く
+ * - none: 裏で聞けないエージェント。新しい会話を始めるかを人に聞く
  */
 export type CandidatesStart =
   | { via: 'history'; id: string; session: SessionInfo }
+  | { via: 'direct'; id: string }
   | { via: 'none'; reason: string }
 
 /** 候補 1 つ（alternatives スキルの結果の JSON） */
@@ -215,6 +246,8 @@ export type ResultMode = 'auto-replace' | 'auto-replace-keep' | 'card'
 
 export interface AppSettings {
   agent: AgentId
+  models: AgentModels
+  efforts: AgentEfforts
   /** agent が custom のときの起動コマンド */
   customCommand: string
   resultMode: ResultMode
@@ -229,6 +262,8 @@ export interface AppState {
   lastRoot?: string
   lastFile?: string
   agent?: AgentId
+  models?: Partial<AgentModels>
+  efforts?: Partial<AgentEfforts>
   customCommand?: string
   resultMode?: ResultMode
   magi?: boolean
@@ -243,6 +278,7 @@ export type MenuCommand =
   | 'open-folder'
   | 'save'
   | 'toggle-agent'
+  | { settingsAgent: AgentId }
   | 'translate'
   | 'materials-ja-en'
   | 'polish'
@@ -255,6 +291,7 @@ export type MenuCommand =
   | 'consistency'
   | 'history-panel'
   | 'export'
+  | 'import-docx'
   | 'chem'
 
 /** 文献ファイル（.bib・CSL JSON）の 1 件 */
@@ -266,12 +303,35 @@ export interface CiteEntry {
   year: string
   journal: string
   doi: string
+  url?: string
+  /** 取り込み元のローカルファイル（PDF 等） */
+  sourceFile?: string
+  /** 仮登録や書誌情報不足で AI 整形がおすすめか */
+  needsFormat?: boolean
+  /** どのファイルから読んだか（原稿フォルダからの相対パス） */
+  file?: string
 }
 
 /** 原稿フォルダの文献一覧。files が 0 なら文献ファイルが無い（キーの確かめはしない） */
 export interface CiteList {
   files: number
   entries: CiteEntry[]
+}
+
+/** URL・DOI・PDF・.bib から文献を取り込む入力 */
+export type CiteImportInput = { kind: 'url'; url: string } | { kind: 'file'; path: string }
+
+/** 文献取り込みの結果 */
+export type CiteImportResult =
+  | { ok: true; entry: CiteEntry; bibFile: string; duplicate: boolean; addedCount?: number; provisional?: boolean }
+  | { ok: false; error: string }
+
+/** AI による BibTeX 整形が完了したときの通知 */
+export interface CiteFormattedEvent {
+  oldKey: string
+  newKey: string
+  entry: CiteEntry
+  bibFile: string
 }
 
 /** 右クリックのメニューの項目（main が OS のメニューで出す） */
@@ -321,6 +381,11 @@ export interface ExportResult {
   /** うまくいかなかった理由（人に見せる） */
   error?: string
 }
+
+/** Word (.docx) → Markdown 取り込みの結果 */
+export type DocxImportResult =
+  | { ok: true; file: string; textBoxes: number; comments: number; canceled?: false }
+  | { ok: false; canceled?: boolean; error?: string }
 
 // ---- 本文と SI の整合チェック ----
 

@@ -3,6 +3,9 @@ import { EditorSelection, EditorState, type StateEffect, Transaction } from '@co
 import { EditorView } from '@codemirror/view'
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from 'react'
 import type { AgentRequestInput, ContextMenuItem, ResultMode } from '../../../shared/types'
+import type { XrefEntry } from '../../../shared/xref'
+import { setXrefs } from '../editor/xref'
+import { modShift } from '../platform'
 import { addPending, findPending, removePending } from '../editor/pending'
 import { wrapChem } from '../editor/math'
 import { editorExtensions } from '../editor/setup'
@@ -69,10 +72,13 @@ export interface EditorHandle {
   /** 頼んだ範囲の現在のテキストと位置（翻訳中の原文変更を検知・再翻訳するため） */
   pendingRange(id: string): SelectionInfo | null
   /**
-   * 頼んだ範囲に結果を入れる。範囲が残っていなければ null。
+   * 頼んだ範囲に結果を入れる。タブ切替等で目印が消えていても fallbackOriginal が本文にあればそこへ入れる。
+   * 範囲が残っていなければ null。
    * track なら、入れた訳文を訳文の範囲として覚える（ほかの候補を聞けるように）。入れた範囲を返す
    */
-  apply(id: string, text: string, mode: ApplyMode, track: boolean): { from: number; to: number } | null
+  apply(id: string, text: string, mode: ApplyMode, track: boolean, fallbackOriginal?: string): { from: number; to: number } | null
+  /** カーソル位置にテキストを挿入する（引用キー挿入など） */
+  insertText(text: string): void
   /** 訳文の範囲を付ける（開いたとき） */
   setTranslations(ranges: TranslatedRange[]): void
   /** 今の訳文の範囲と文字（保存のときに記録へ合わせる） */
@@ -95,12 +101,18 @@ export interface EditorHandle {
   replaceText(from: number, to: number, text: string): boolean
   /** from〜to を選んで、画面の中ほどに出す */
   reveal(from: number, to: number): void
+  /** 本文中の @oldKey を @newKey に一括更新する（置換件数を返す） */
+  replaceCiteKey(oldKey: string, newKey: string): number
+  /** 図表・式の自動採番一覧をエディタへ反映する */
+  setXrefs(entries: XrefEntry[]): void
 }
 
 interface Props {
   onEdit: () => void
   onAction: (task: Task, mode?: ResultMode) => void
   onCandidates: (w: WordInfo) => void
+  onFormatCite?: (key: string) => void
+  onImportAndFormatUrl?: (url: string) => void
   onStats?: (s: EditorStats) => void
   /** スクロールなどで、上に重ねたもの（候補の窓）の位置を合わせ直すとき */
   onLayout?: () => void
@@ -134,13 +146,13 @@ function countStats(state: EditorState): EditorStats {
 }
 
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(
-  { onEdit, onAction, onCandidates, onStats, onLayout, overlay },
+  { onEdit, onAction, onCandidates, onFormatCite, onImportAndFormatUrl, onStats, onLayout, overlay },
   ref
 ) {
   const wrapRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
-  const cb = useRef({ onEdit, onAction, onCandidates, onStats, onLayout })
-  cb.current = { onEdit, onAction, onCandidates, onStats, onLayout }
+  const cb = useRef({ onEdit, onAction, onCandidates, onFormatCite, onImportAndFormatUrl, onStats, onLayout })
+  cb.current = { onEdit, onAction, onCandidates, onFormatCite, onImportAndFormatUrl, onStats, onLayout }
   const [menu, setMenu] = useState<MenuPos | null>(null)
   /** クリックした英単語の下に出す「ほかの候補」 */
   const [wordChip, setWordChip] = useState<WordInfo | null>(null)
@@ -237,11 +249,27 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
       })
     ])
 
+  /** クリック位置にある引用キー（[@key] / @key）を返す */
+  const citeKeyAt = (view: EditorView, pos: number): string | null => {
+    const line = view.state.doc.lineAt(pos)
+    const offset = pos - line.from
+    for (const m of line.text.matchAll(/(?<![\w@])@([A-Za-z0-9_][\w:.#$%&+?<>~/-]*)/g)) {
+      const start = m.index ?? -1
+      const end = start + m[0].length
+      if (offset >= start && offset <= end) return m[1]
+    }
+    return null
+  }
+
   const openContextMenu = async (view: EditorView, pos: number | null): Promise<void> => {
     setWordChip(null)
     const sel = view.state.selection.main
     const word = pos !== null ? englishWordAt(view, pos) : null
+    const citeKey = pos !== null ? citeKeyAt(view, pos) : null
     const selText = sel.empty ? '' : view.state.sliceDoc(sel.from, sel.to)
+    const selTrim = selText.trim()
+    const isUrlOrDoi =
+      /^https?:\/\/\S+$/i.test(selTrim) || /^(?:doi:\s*)?10\.\d{4,9}\/\S+$/i.test(selTrim) || /^arXiv:\s*\d{4}\.\d{4,5}/i.test(selTrim)
     const items: ContextMenuItem[] = []
     if (!sel.empty) {
       items.push(
@@ -258,15 +286,29 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         { id: 'ask', label: 'この範囲について質問' },
         { type: 'separator' }
       )
+      if (isUrlOrDoi) {
+        items.push({ id: 'import-format-url', label: '選んだ URL / DOI を文献登録して AI で整形' }, { type: 'separator' })
+      }
     } else {
       items.push({ id: 'audit:card', label: 'この原稿全体を論理監査（manuscript-argument-audit）' }, { type: 'separator' })
     }
-    if (word && (sel.empty || selText === word.word)) {
+    if (citeKey) {
+      items.push({ id: 'format-cite', label: `AI で [@${citeKey}] の書誌情報を整形` }, { type: 'separator' })
+    }
+    if (word && !citeKey && (sel.empty || selText === word.word)) {
       items.push({ id: 'word', label: `「${word.word}」のほかの候補…` }, { type: 'separator' })
     }
     items.push({ role: 'cut', label: '切り取り' }, { role: 'copy', label: 'コピー' }, { role: 'paste', label: '貼り付け' })
     const chosen = await api.ui.contextMenu(items)
     if (!chosen) return
+    if (chosen === 'format-cite' && citeKey) {
+      cb.current.onFormatCite?.(citeKey)
+      return
+    }
+    if (chosen === 'import-format-url' && isUrlOrDoi) {
+      cb.current.onImportAndFormatUrl?.(selTrim)
+      return
+    }
     if (chosen === 'word' && word) {
       cb.current.onCandidates(word)
       return
@@ -380,12 +422,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         lineTo: doc.lineAt(range.to).number
       }
     },
-    apply(id, text, mode, track) {
+    apply(id, text, mode, track, fallbackOriginal) {
       const view = viewRef.current
       if (!view) return null
-      const range = findPending(view.state, id)
-      if (!range) return null
       const doc = view.state.doc
+      let range = findPending(view.state, id)
+      if (!range && fallbackOriginal) {
+        const idx = doc.toString().indexOf(fallbackOriginal)
+        if (idx >= 0) range = { from: idx, to: idx + fallbackOriginal.length }
+      }
+      if (!range) return null
       const original = doc.sliceString(range.from, range.to)
       const wholeLines = doc.lineAt(range.from).from === range.from && doc.lineAt(range.to).to === range.to
       let insert: string
@@ -532,6 +578,36 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
         effects: EditorView.scrollIntoView(Math.min(from, len), { y: 'center' })
       })
       view.focus()
+    },
+    insertText(text) {
+      const view = viewRef.current
+      if (!view) return
+      const sel = view.state.selection.main
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: text },
+        selection: EditorSelection.cursor(sel.from + text.length),
+        scrollIntoView: true
+      })
+      view.focus()
+    },
+    replaceCiteKey(oldKey, newKey) {
+      const view = viewRef.current
+      if (!view || !oldKey || !newKey || oldKey === newKey) return 0
+      const text = view.state.doc.toString()
+      const esc = oldKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const re = new RegExp(`(?<![\\w@])@${esc}(?![\\w:.#$%&+?<>~/-])`, 'g')
+      const changes: { from: number; to: number; insert: string }[] = []
+      for (const m of text.matchAll(re)) {
+        const from = m.index ?? -1
+        if (from >= 0) changes.push({ from, to: from + m[0].length, insert: `@${newKey}` })
+      }
+      if (changes.length > 0) view.dispatch({ changes, userEvent: 'input.agent' })
+      return changes.length
+    },
+    setXrefs(entries) {
+      const view = viewRef.current
+      if (!view) return
+      view.dispatch({ effects: setXrefs.of(entries), annotations: Transaction.addToHistory.of(false) })
     }
   }))
 
@@ -539,19 +615,19 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(
     <div className="editor-wrap" ref={wrapRef}>
       {menu && (
         <div className="sel-menu" style={{ left: menu.left, top: menu.top }} onMouseDown={(e) => e.preventDefault()}>
-          <button onClick={() => cb.current.onAction('materials-ja-en')} title="materials-ja-en（⌘⇧M）">
+          <button onClick={() => cb.current.onAction('materials-ja-en')} title={`materials-ja-en（${modShift('M')}）`}>
             材料英訳
           </button>
-          <button onClick={() => cb.current.onAction('translate')} title="⌘⇧E（右クリックで、反映のしかたを選べます）">
+          <button onClick={() => cb.current.onAction('translate')} title={`${modShift('E')}（右クリックで、反映のしかたを選べます）`}>
             英訳
           </button>
-          <button onClick={() => cb.current.onAction('polish')} title="⌘⇧R">
+          <button onClick={() => cb.current.onAction('polish')} title={modShift('R')}>
             推敲
           </button>
-          <button onClick={() => cb.current.onAction('audit', 'card')} title="manuscript-argument-audit（⌘⇧A）">
+          <button onClick={() => cb.current.onAction('audit', 'card')} title={`manuscript-argument-audit（${modShift('A')}）`}>
             論理監査
           </button>
-          <button onClick={() => cb.current.onAction('ask')} title="⌘⇧K">
+          <button onClick={() => cb.current.onAction('ask')} title={modShift('K')}>
             質問
           </button>
         </div>

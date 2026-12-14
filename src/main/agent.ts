@@ -11,8 +11,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import * as pty from 'node-pty'
+import type { Effort } from '../shared/effort'
 import type { AgentId, AgentResult, AgentSessionState, AgentStatus, AgentTask } from '../shared/types'
-import { type AgentProfile, type LaunchContext, type McpServer, loginPath, q } from './agents'
+import { type AgentProfile, type LaunchContext, type McpServer, loginPath, q, withPath } from './agents'
+import { TerminalScreen } from './terminal-screen'
 
 const isWin = process.platform === 'win32'
 
@@ -22,8 +24,14 @@ const isWin = process.platform === 'win32'
  * なので打ち込むのはフックが来てからだけ。来ないときと、フックの無いエージェントは、人が「送る」を押す。
  */
 const SETUP_HINT_MS = 15000
-/** フックの後、画面の書き出しが止まってから打ち込むまでの時間 */
+/** フックまたは準備サインの後、画面の書き出しが止まってから打ち込むまでの時間 */
 const QUIET_MS = 350
+/** 文字入力と Enter を分ける間隔（Windows ConPTY + Codex の paste_burst 確定を待つため長めに取る） */
+const SEND_STEP_MS = isWin ? 650 : 200
+/** 出力が続き続ける場合でも Enter 送信を打ち切る上限 */
+const SEND_ENTER_MAX_WAIT_MS = 2500
+/** 連続送信時の次アイテムまでの間隔 */
+const SEND_NEXT_MS = 400
 /** 裏で動かす claude -p などを待つ上限 */
 const HEADLESS_TIMEOUT_MS = 180000
 
@@ -31,10 +39,15 @@ const HEADLESS_TIMEOUT_MS = 180000
 
 export class Handoff {
   readonly dir: string
+  private onResult: (r: AgentResult) => void
   private watcher: fs.FSWatcher | null = null
   private timers = new Map<string, NodeJS.Timeout>()
+  private pendingIds = new Set<string>()
+  private delivered = new Set<string>()
+  private pollTimer: NodeJS.Timeout | null = null
 
-  constructor(private onResult: (r: AgentResult) => void) {
+  constructor(onResult: (r: AgentResult) => void) {
+    this.onResult = onResult
     // 一時フォルダは実体のパスにしておく（/var → /private/var。許可のルールと食い違わないように）
     const base = fs.realpathSync(os.tmpdir())
     this.dir = path.join(base, 'manuscriptor', `${process.pid}-${Date.now().toString(36)}`)
@@ -57,16 +70,36 @@ export class Handoff {
     const h = this.dir
     const hPosix = h.split(path.sep).join('/')
     const ready = this.readyFile(nonce)
-    const startHook = isWin
-      ? `node -e "if(process.env.MANUSCRIPTOR_SESSION===${JSON.stringify(nonce)}){const fs=require('fs');fs.writeFileSync(${JSON.stringify(ready)},fs.readFileSync(0,'utf8'))}"`
-      : `[ "$MANUSCRIPTOR_SESSION" = "${nonce}" ] && cat > ${q(ready)} || true`
-    const endHook = isWin
-      ? `node -e "if(process.env.MANUSCRIPTOR_SESSION===${JSON.stringify(nonce)}){require('fs').rmSync(${JSON.stringify(ready)},{force:true})}"`
-      : `[ "$MANUSCRIPTOR_SESSION" = "${nonce}" ] && rm -f ${q(ready)} || true`
+    let startHook: string
+    let endHook: string
+    if (isWin) {
+      // Windows ではフック実行シェルが cmd / Git Bash / PowerShell と揺れるため、小さな .cjs に逃がして引用符崩れを防ぐ
+      const hookScript = path.join(h, 'hook.cjs')
+      const hookPosix = hookScript.split(path.sep).join('/')
+      fs.writeFileSync(
+        hookScript,
+        [
+          "const fs = require('fs');",
+          `if (process.env.MANUSCRIPTOR_SESSION !== ${JSON.stringify(nonce)}) process.exit(0);`,
+          `const ready = ${JSON.stringify(ready)};`,
+          "if (process.argv[2] === 'start') { fs.writeFileSync(ready, fs.readFileSync(0, 'utf8')); }",
+          "else if (process.argv[2] === 'end') { fs.rmSync(ready, { force: true }); }"
+        ].join('\n'),
+        'utf8'
+      )
+      startHook = `node "${hookPosix}" start`
+      endHook = `node "${hookPosix}" end`
+    } else {
+      startHook = `[ "$MANUSCRIPTOR_SESSION" = "${nonce}" ] && cat > ${q(ready)} || true`
+      endHook = `[ "$MANUSCRIPTOR_SESSION" = "${nonce}" ] && rm -f ${q(ready)} || true`
+    }
+    const allow = isWin
+      ? [`Read(/${hPosix}/**)`, `Edit(/${hPosix}/**)`, `Read(//${hPosix}/**)`, `Edit(//${hPosix}/**)`, `Read(${hPosix}/**)`, `Edit(${hPosix}/**)`]
+      : [`Read(/${hPosix}/**)`, `Edit(/${hPosix}/**)`]
     const settings = {
       permissions: {
         // 依頼ファイルを読み、結果を書くのは、確認なしでよい（Edit のルールは Write にも効く。// で始まると絶対パス）
-        allow: [`Read(/${hPosix}/**)`, `Edit(/${hPosix}/**)`]
+        allow
       },
       hooks: {
         SessionStart: [{ hooks: [{ type: 'command', command: startHook }] }],
@@ -118,6 +151,8 @@ export class Handoff {
       ''
     ].join('\n')
     fs.writeFileSync(reqFile, front + body + (body.endsWith('\n') ? '' : '\n'), 'utf8')
+    this.pendingIds.add(id)
+    this.ensurePolling()
     return { id, reqFile, resultFile }
   }
 
@@ -127,7 +162,49 @@ export class Handoff {
 
   dispose(): void {
     this.watcher?.close()
+    if (this.pollTimer) clearInterval(this.pollTimer)
+    this.pollTimer = null
     for (const t of this.timers.values()) clearTimeout(t)
+  }
+
+  private scheduleRead(id: string): void {
+    if (this.delivered.has(id)) return
+    const prev = this.timers.get(id)
+    if (prev) clearTimeout(prev)
+    this.timers.set(
+      id,
+      setTimeout(() => {
+        this.timers.delete(id)
+        if (this.delivered.has(id)) return
+        const text = readResult(path.join(this.dir, 'results', `${id}.md`))
+        // 空（作っただけ・書いている途中・frontmatter だけ）は、まだ届いていないとみなす。
+        // 空を渡すと、選んだ範囲が消えて保存される（2026-12-13 の確かめで起きた）
+        if (text !== null && text.trim() !== '') {
+          this.delivered.add(id)
+          this.pendingIds.delete(id)
+          if (this.pendingIds.size === 0 && this.pollTimer) {
+            clearInterval(this.pollTimer)
+            this.pollTimer = null
+          }
+          this.onResult({ id, text })
+        }
+      }, 250)
+    )
+  }
+
+  /** Windows の fs.watch が結果ファイル作成を取りこぼした場合の保険として、未到着の依頼だけ軽く確認する */
+  private ensurePolling(): void {
+    if (this.pollTimer) return
+    this.pollTimer = setInterval(() => {
+      if (this.pendingIds.size === 0) {
+        if (this.pollTimer) clearInterval(this.pollTimer)
+        this.pollTimer = null
+        return
+      }
+      for (const id of [...this.pendingIds]) {
+        if (this.hasResult(id)) this.scheduleRead(id)
+      }
+    }, 700)
   }
 
   private watchResults(): void {
@@ -136,23 +213,31 @@ export class Handoff {
       if (!name || !name.endsWith('.md')) return
       const id = name.slice(0, -3)
       // 書き込みが続くことがある（Write の後に Edit など）。落ち着いてから読む
-      const prev = this.timers.get(id)
-      if (prev) clearTimeout(prev)
-      this.timers.set(
-        id,
-        setTimeout(() => {
-          this.timers.delete(id)
-          const text = readResult(path.join(dir, name))
-          // 空（作っただけ・書いている途中・frontmatter だけ）は、まだ届いていないとみなす。
-          // 空を渡すと、選んだ範囲が消えて保存される（2026-12-13 の確かめで起きた）
-          if (text !== null && text.trim() !== '') this.onResult({ id, text })
-        }, 250)
-      )
+      this.scheduleRead(id)
     })
   }
 }
 
 // ---- 右のパネルの PTY ----
+
+export interface QueuedMessage {
+  text: string
+  enter: boolean
+}
+
+export interface PtyHandle {
+  write(data: string): void
+  resize(cols: number, rows: number): void
+  kill(): void
+  onData(cb: (data: string) => void): void
+  onExit(cb: (e: { exitCode: number; signal?: number }) => void): void
+}
+
+export type PtySpawnFn = (
+  file: string,
+  args: string[] | string,
+  options: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions
+) => PtyHandle
 
 export interface AgentOptions {
   profile: AgentProfile
@@ -160,22 +245,42 @@ export interface AgentOptions {
   handoff: Handoff
   onData: (data: string) => void
   onState: (s: AgentSessionState) => void
+  /** テスト用の差し替え口 */
+  spawn?: PtySpawnFn
+  setupHintMs?: number
+  quietMs?: number
+  sendStepMs?: number
+  sendNextMs?: number
 }
 
 export class AgentSession {
   status: AgentStatus = 'stopped'
   /** 今の会話の id（Claude はフックの入力で分かる） */
   sessionId: string | null = null
-  private term: pty.IPty | null = null
-  private queue: { text: string; enter: boolean }[] = []
+  private opts: AgentOptions
+  private term: PtyHandle | null = null
+  private queue: QueuedMessage[] = []
+  private lastSent: QueuedMessage | null = null
+  private flushing = false
+  private sendError = false
   private watcher: fs.FSWatcher | null = null
   private quietTimer: NodeJS.Timeout | null = null
   private setupTimer: NodeJS.Timeout | null = null
+  private flushTimer: NodeJS.Timeout | null = null
+  private enterMaxTimer: NodeJS.Timeout | null = null
+  private pendingEnter: (() => void) | null = null
+  private pendingEnterStepMs = SEND_STEP_MS
   private sessionStarted = false
+  private screen = new TerminalScreen()
+  private runtimeModel: string | undefined
+  private runtimeEffort: Effort | undefined
+  private setupReason: string | undefined
   /** この PTY の合言葉 */
   private readonly nonce = Math.random().toString(36).slice(2, 12)
 
-  constructor(private opts: AgentOptions) {}
+  constructor(opts: AgentOptions) {
+    this.opts = opts
+  }
 
   get agent(): AgentId {
     return this.opts.profile.id
@@ -190,7 +295,19 @@ export class AgentSession {
   }
 
   get state(): AgentSessionState {
-    return { agent: this.agent, status: this.status, sessionId: this.sessionId, queued: this.queue.length }
+    return {
+      agent: this.agent,
+      model: this.runtimeModel ?? this.opts.ctx.model ?? '',
+      effort: this.runtimeEffort ?? this.opts.ctx.effort,
+      configuredModel: this.opts.ctx.model ?? '',
+      configuredEffort: this.opts.ctx.effort,
+      status: this.status,
+      ...(this.setupReason ? { setupReason: this.setupReason } : {}),
+      sessionId: this.sessionId,
+      queued: this.queue.length,
+      ...(this.sendError ? { sendError: true } : {}),
+      canResend: this.queue.length > 0 || this.lastSent !== null
+    }
   }
 
   start(cols: number, rows: number): void {
@@ -198,10 +315,15 @@ export class AgentSession {
     const { handoff, ctx, profile } = this.opts
     handoff.writeAgentFiles(this.nonce, ctx.mcp)
     fs.rmSync(handoff.readyFile(this.nonce), { force: true })
+    this.screen = new TerminalScreen(cols, rows)
     const shell = isWin ? 'powershell.exe' : process.env.SHELL || '/bin/zsh'
     const launchCmd = profile.launch(ctx)
-    const shellArgs = isWin ? ['-NoLogo', '-NoExit', '-Command', launchCmd] : ['-l', '-i', '-c', `${launchCmd}; exec ${q(shell)} -l -i`]
-    const term = pty.spawn(shell, shellArgs, {
+    const winCmd = `[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ${launchCmd}`
+    const shellArgs = isWin ? ['-NoLogo', '-NoProfile', '-Command', winCmd] : ['-l', '-i', '-c', `${launchCmd}; exec ${q(shell)} -l -i`]
+    const spawnFn: PtySpawnFn = this.opts.spawn ?? pty.spawn
+    const term = spawnFn(shell, shellArgs, {
+      // 同梱の ConPTY を使い、会話を切り替える際の AttachConsole と端末終了の競合を避ける。
+      useConptyDll: isWin,
       name: 'xterm-256color',
       cols,
       rows,
@@ -213,14 +335,26 @@ export class AgentSession {
     term.onData((d) => {
       if (this.term !== term) return
       this.opts.onData(d)
-      if (this.sessionStarted && (this.status === 'starting' || this.status === 'setup')) this.armQuiet()
+      this.screen.feed(d)
+      if (this.pendingEnter) this.armPendingEnter()
+      const screenText = this.screen.text()
+      this.updateRuntimeInfo(screenText)
+      if (this.opts.profile.hooks) {
+        if (this.sessionStarted && (this.status === 'starting' || this.status === 'setup')) this.armQuiet()
+      } else if (this.opts.profile.detectScreen && (this.status === 'starting' || this.status === 'setup')) {
+        this.handleScreenDetect(screenText)
+      }
     })
     term.onExit(() => {
       if (this.term !== term) return
       this.term = null
+      this.clearTimers()
+      this.watcher?.close()
+      this.watcher = null
+      if (this.queue.length > 0) this.sendError = true
       this.setStatus('exited')
     })
-    this.watchReady()
+    if (this.opts.profile.hooks) this.watchReady()
     this.beginStarting()
   }
 
@@ -229,7 +363,10 @@ export class AgentSession {
   }
 
   resize(cols: number, rows: number): void {
-    if (cols > 0 && rows > 0) this.term?.resize(cols, rows)
+    if (cols > 0 && rows > 0) {
+      this.screen.resize(cols, rows)
+      this.term?.resize(cols, rows)
+    }
   }
 
   /** 依頼ファイルを渡す（準備ができていなければ、できるまで待つ） */
@@ -238,72 +375,272 @@ export class AgentSession {
     this.send(text, enter)
   }
 
-  /** 合図を待たずに、待っている依頼を送る（人が押したときだけ） */
+  /** 合図を待たずに、待っている依頼を送る（人が押したとき・再送時） */
   forceReady(): void {
-    if (this.term && (this.status === 'starting' || this.status === 'setup')) this.becomeReady()
+    if (!this.term) return
+    if (this.status === 'starting' || this.status === 'setup') {
+      this.setupReason = undefined
+      this.becomeReady()
+    } else if (this.status === 'ready' && this.queue.length > 0) {
+      this.flush()
+    }
   }
 
-  kill(): void {
+  /** 未送信キュー、または直近送信済みの依頼を再送する */
+  resend(): boolean {
+    if (this.queue.length > 0) {
+      this.sendError = false
+      if (this.status === 'ready' && this.term) {
+        this.flush()
+        return true
+      }
+      if ((this.status === 'starting' || this.status === 'setup') && this.term) {
+        this.forceReady()
+        return true
+      }
+      if (this.status === 'shell' && this.term) {
+        this.relaunchFromShell()
+        return true
+      }
+      return false
+    }
+    if (this.lastSent && this.term && this.status !== 'exited' && this.status !== 'stopped') {
+      this.send(this.lastSent.text, this.lastSent.enter)
+      return true
+    }
+    return false
+  }
+
+  /** セッション終了後に別のセッションへ引き継いで再送するための未送信・直近送信項目を取り出す */
+  takeResendItems(): QueuedMessage[] {
+    if (this.queue.length > 0) {
+      this.sendError = false
+      return this.queue.splice(0)
+    }
+    if (this.lastSent) return [this.lastSent]
+    return []
+  }
+
+  kill(): Promise<void> {
     const term = this.term
     this.term = null
+    // Windows の ConPTY は kill 後も非同期で終了通知を送る。通知が来ない場合も終了を妨げない。
+    const closed = term && isWin ? new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 1500)
+      term.onExit(() => {
+        clearTimeout(timer)
+        resolve()
+      })
+    }) : Promise.resolve()
     term?.kill()
     this.watcher?.close()
     this.watcher = null
     this.clearTimers()
     this.queue = []
+    this.lastSent = null
+    this.sendError = false
+    this.setupReason = undefined
+    this.runtimeModel = undefined
+    this.runtimeEffort = undefined
     fs.rmSync(this.opts.handoff.readyFile(this.nonce), { force: true })
     this.setStatus('stopped')
+    return closed
   }
 
-  private send(text: string, enter: boolean): void {
+  send(text: string, enter: boolean): void {
     if (this.status === 'shell' && this.term) {
       // エージェントが終わっている。もう一度起こしてから送る（新しい会話になる）
-      this.term.write(this.opts.profile.launch({ ...this.opts.ctx, resume: undefined }) + '\r')
-      this.beginStarting()
+      this.relaunchFromShell()
     }
+    this.sendError = false
     this.queue.push({ text, enter })
     if (this.status === 'ready') this.flush()
     else this.opts.onState(this.state)
   }
 
+  private relaunchFromShell(): void {
+    if (!this.term) return
+    this.term.write(this.opts.profile.launch({ ...this.opts.ctx, resume: undefined }) + '\r')
+    this.beginStarting()
+  }
+
   private flush(): void {
-    const term = this.term
-    if (!term) return
-    const items = this.queue.splice(0)
-    if (items.length > 0) this.opts.onState(this.state)
-    let delay = 0
-    for (const item of items) {
-      // 文字と Enter を同じかたまりで送ると、貼り付けとして扱われて送信されないことがあるので分ける
-      setTimeout(() => term.write(item.text), delay)
-      delay += 150
-      if (item.enter) {
-        setTimeout(() => term.write('\r'), delay)
-        delay += 400
-      }
+    if (this.flushing || !this.term || this.status !== 'ready' || this.queue.length === 0) return
+    this.flushing = true
+    if (this.sendError) {
+      this.sendError = false
+      this.opts.onState(this.state)
     }
+    this.flushNext(this.term)
+  }
+
+  private flushNext(term: PtyHandle): void {
+    if (this.term !== term || this.status !== 'ready' || this.queue.length === 0) {
+      this.flushing = false
+      if (this.queue.length > 0) this.sendError = true
+      this.opts.onState(this.state)
+      return
+    }
+    const item = this.queue[0]
+    try {
+      term.write(item.text)
+    } catch {
+      this.flushing = false
+      this.sendError = true
+      this.opts.onState(this.state)
+      return
+    }
+    const stepMs = this.opts.sendStepMs ?? SEND_STEP_MS
+    if (!item.enter) {
+      if (this.queue[0] === item) this.queue.shift()
+      this.lastSent = item
+      this.opts.onState(this.state)
+      if (this.queue.length === 0) {
+        this.flushing = false
+        return
+      }
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null
+        this.flushNext(term)
+      }, stepMs)
+      return
+    }
+    // 文字と Enter を同じかたまりで送ると、貼り付けとして扱われて送信されないことがあるので分ける。
+    // Windows ConPTY + Codex では paste_burst 確定後の画面描画（onData）まで待ってから Enter を送る。
+    const fireEnter = (): void => {
+      if (this.pendingEnter !== fireEnter) return
+      this.clearPendingEnter()
+      if (this.term !== term || this.status !== 'ready' || this.queue[0] !== item) {
+        this.flushing = false
+        if (this.queue.length > 0) this.sendError = true
+        this.opts.onState(this.state)
+        return
+      }
+      try {
+        term.write('\r')
+      } catch {
+        this.flushing = false
+        this.sendError = true
+        this.opts.onState(this.state)
+        return
+      }
+      if (this.queue[0] === item) this.queue.shift()
+      this.lastSent = item
+      this.opts.onState(this.state)
+      if (this.queue.length === 0) {
+        this.flushing = false
+        return
+      }
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null
+        this.flushNext(term)
+      }, this.opts.sendNextMs ?? SEND_NEXT_MS)
+    }
+    this.pendingEnter = fireEnter
+    this.pendingEnterStepMs = stepMs
+    this.armPendingEnter()
+    this.enterMaxTimer = setTimeout(fireEnter, Math.max(stepMs * 4, SEND_ENTER_MAX_WAIT_MS))
+  }
+
+  private armPendingEnter(): void {
+    if (!this.pendingEnter) return
+    if (this.flushTimer) clearTimeout(this.flushTimer)
+    const cb = this.pendingEnter
+    this.flushTimer = setTimeout(cb, this.pendingEnterStepMs)
+  }
+
+  private clearPendingEnter(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer)
+    if (this.enterMaxTimer) clearTimeout(this.enterMaxTimer)
+    this.flushTimer = null
+    this.enterMaxTimer = null
+    this.pendingEnter = null
   }
 
   private beginStarting(): void {
     this.sessionStarted = false
+    this.setupReason = undefined
+    this.runtimeModel = undefined
+    this.runtimeEffort = undefined
+    this.sendError = false
     this.clearTimers()
-    if (!this.opts.profile.hooks) {
-      // 合図を受け取れないエージェント: 最初の依頼は人が「送る」を押す
+    this.screen.clear()
+    const autoDetect = this.opts.profile.hooks || Boolean(this.opts.profile.detectScreen)
+    if (!autoDetect) {
+      // 合図を受け取れないエージェントでは、入力準備を人が確認してから送信する。
       this.setStatus('setup')
       return
     }
     this.setStatus('starting')
     this.setupTimer = setTimeout(() => {
       if (this.status === 'starting') this.setStatus('setup')
-    }, SETUP_HINT_MS)
+    }, this.opts.setupHintMs ?? SETUP_HINT_MS)
+  }
+
+  private handleScreenDetect(screenText: string): void {
+    const res = this.opts.profile.detectScreen?.(screenText) ?? null
+    if (res?.kind === 'blocking') {
+      if (this.quietTimer) {
+        clearTimeout(this.quietTimer)
+        this.quietTimer = null
+      }
+      if (this.setupTimer) {
+        clearTimeout(this.setupTimer)
+        this.setupTimer = null
+      }
+      const changed = this.setupReason !== res.reason
+      this.setupReason = res.reason
+      this.setStatus('setup', changed)
+      return
+    }
+    if (res?.kind === 'ready') {
+      if (this.setupReason) {
+        this.setupReason = undefined
+        this.opts.onState(this.state)
+      }
+      this.armQuiet()
+      return
+    }
+    if (this.quietTimer) {
+      clearTimeout(this.quietTimer)
+      this.quietTimer = null
+    }
+  }
+
+  private updateRuntimeInfo(screenText: string): void {
+    const info = this.opts.profile.parseRuntimeInfo?.(screenText)
+    if (!info) return
+    const nextModel = info.model ?? this.runtimeModel
+    const nextEffort = info.effort ?? this.runtimeEffort
+    if (nextModel === this.runtimeModel && nextEffort === this.runtimeEffort) return
+    this.runtimeModel = nextModel
+    this.runtimeEffort = nextEffort
+    this.opts.onState(this.state)
   }
 
   private armQuiet(): void {
     if (this.quietTimer) clearTimeout(this.quietTimer)
-    this.quietTimer = setTimeout(() => this.becomeReady(), QUIET_MS)
+    this.quietTimer = setTimeout(() => {
+      this.quietTimer = null
+      if (!this.term) return
+      if (!this.opts.profile.hooks && this.opts.profile.detectScreen) {
+        const res = this.opts.profile.detectScreen(this.screen.text())
+        if (res?.kind === 'blocking') {
+          const changed = this.setupReason !== res.reason
+          this.setupReason = res.reason
+          this.setStatus('setup', changed)
+          return
+        }
+        if (res?.kind !== 'ready') return
+      }
+      this.becomeReady()
+    }, this.opts.quietMs ?? QUIET_MS)
   }
 
   private becomeReady(): void {
+    if (!this.term) return
     this.clearTimers()
+    this.setupReason = undefined
     this.readSessionId()
     this.setStatus('ready', true)
     this.flush()
@@ -312,7 +649,9 @@ export class AgentSession {
   private clearTimers(): void {
     if (this.quietTimer) clearTimeout(this.quietTimer)
     if (this.setupTimer) clearTimeout(this.setupTimer)
+    this.clearPendingEnter()
     this.quietTimer = this.setupTimer = null
+    this.flushing = false
   }
 
   private setStatus(s: AgentStatus, force = false): void {
@@ -345,6 +684,7 @@ export class AgentSession {
         else if (this.status === 'ready') {
           // /clear などで会話が替わった。書き終わるのを少し待ってから読む
           setTimeout(() => {
+            if (!this.term || this.status !== 'ready') return
             this.readSessionId()
             this.setStatus('ready', true)
           }, 100)
@@ -373,14 +713,15 @@ export async function runHeadless(
 ): Promise<void> {
   const PATH = await loginPath()
   const child = isWin
-    ? spawn('powershell.exe', ['-NoProfile', '-Command', line], {
+    ? spawn('powershell.exe', ['-NoProfile', '-Command', `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${line}`], {
         cwd: fs.existsSync(cwd) ? cwd : os.homedir(),
-        env: { ...agentEnv(), PATH },
-        stdio: ['ignore', 'pipe', 'pipe']
+        env: withPath(agentEnv(), PATH),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
       })
     : spawn('/bin/sh', ['-c', line], {
         cwd: fs.existsSync(cwd) ? cwd : os.homedir(),
-        env: { ...agentEnv(), PATH },
+        env: withPath(agentEnv(), PATH),
         stdio: ['ignore', 'pipe', 'pipe']
       })
   let tail = ''

@@ -4,6 +4,8 @@ import { App } from './App'
 import 'katex/dist/katex.min.css'
 import './styles.css'
 
+document.body.classList.add(window.manuscriptor.platform)
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

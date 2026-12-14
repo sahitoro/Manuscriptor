@@ -1,3 +1,4 @@
+import { autocompletion } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { yamlFrontmatter } from '@codemirror/lang-yaml'
@@ -6,7 +7,8 @@ import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/sea
 import type { Extension } from '@codemirror/state'
 import { drawSelection, EditorView, highlightActiveLine, keymap, placeholder } from '@codemirror/view'
 import { tags as t } from '@lezer/highlight'
-import { cite } from './cite'
+import { cite, citeCompletion } from './cite'
+import { xref, xrefCompletion } from './xref'
 import { livePreview } from './livePreview'
 import { mathPreview } from './math'
 import { pendingField } from './pending'
@@ -72,6 +74,8 @@ export function editorExtensions(extra: Extension[] = []): Extension[] {
     livePreview,
     mathPreview,
     cite,
+    xref,
+    autocompletion({ override: [citeCompletion, xrefCompletion], icons: false }),
     pendingField,
     translatedField,
     translatedHistory,

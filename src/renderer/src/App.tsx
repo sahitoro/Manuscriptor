@@ -1,18 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
 import type {
+  AgentId,
   AgentInfo,
   AgentRequestInput,
   AgentSessionState,
   AppSettings,
   Candidate,
   CandidatesInput,
+  CiteEntry,
+  CiteImportInput,
+  CiteList,
+  DocxImportResult,
   ResultMode,
   WorkspaceInfo
 } from '../../shared/types'
+import { collectCrossRefs, type XrefEntry, type XrefFileInput } from '../../shared/xref'
 import { AgentPanel, type AgentPanelHandle, type ChatItem } from './components/AgentPanel'
+import { AgentSettings } from './components/AgentSettings'
+import { BibPanel, extractDocxDrops, extractDropInputs, hasCiteDrop } from './components/BibPanel'
 import { CandidatesPopover, parseCandidates, type CandState } from './components/Candidates'
 import { Editor, type ApplyMode, type EditorHandle, type EditorStats, type EditorViewState, type WordInfo } from './components/Editor'
 import { Explorer, type ExplorerHandle } from './components/Explorer'
+import { mod, modShift } from './platform'
 import { ExportDialog } from './components/ExportDialog'
 import { ResultCard, type Job } from './components/ResultCard'
 import { HistoryPanel } from './components/HistoryPanel'
@@ -68,6 +77,7 @@ export function App() {
   const [panelWidth, setPanelWidth] = useState(loadWidth)
   const [agentState, setAgentState] = useState<AgentSessionState>({ agent: 'claude', status: 'stopped', sessionId: null })
   const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [settingsAgent, setSettingsAgent] = useState<AgentId | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [jobs, setJobs] = useState<Job[]>([])
   const [chatLog, setChatLog] = useState<ChatItem[]>([])
@@ -80,6 +90,14 @@ export function App() {
   const [exportOpen, setExportOpen] = useState(false)
   /** 変更履歴を読み直す合図（結果を本文に入れるたびに増やす） */
   const [historyTick, setHistoryTick] = useState(0)
+  /** 左メニュー下部の文献リスト */
+  const [citeList, setCiteList] = useState<CiteList>({ files: 0, entries: [] })
+  const [citeBusy, setCiteBusy] = useState(false)
+  const [recentCiteKey, setRecentCiteKey] = useState<string | null>(null)
+  const [formattingCiteKey, setFormattingCiteKey] = useState<string | null>(null)
+  const [xrefEntries, setXrefEntries] = useState<XrefEntry[]>([])
+  const [editorDragOver, setEditorDragOver] = useState(false)
+  const xrefFilesRef = useRef<XrefFileInput[]>([])
 
   const editor = useRef<EditorHandle>(null)
   const agentPanel = useRef<AgentPanelHandle>(null)
@@ -110,7 +128,7 @@ export function App() {
 
   useEffect(() => {
     void api.agents.list().then(setAgents)
-  }, [settings?.customCommand])
+  }, [settings?.customCommand, settingsAgent])
 
   // ---- 保存 ----
 
@@ -156,14 +174,32 @@ export function App() {
     }
   }, [flash])
 
+  /** 開いているファイルの最新テキストを混ぜて、ワークスペース全体の図表番号を即時再計算する */
+  const recomputeXrefs = useCallback((baseFiles?: XrefFileInput[]) => {
+    const files = baseFiles ?? xrefFilesRef.current
+    const wsCur = now.current.ws
+    const curFile = now.current.current
+    const curRel =
+      wsCur && curFile && sameOrUnder(curFile, wsCur.root) ? curFile.slice(wsCur.root.length + 1).replace(/\\/g, '/') : null
+    const liveText = curRel && editor.current ? editor.current.getText() : null
+    const merged: XrefFileInput[] = files.map((f) => (curRel && f.rel === curRel && liveText !== null ? { ...f, text: liveText } : f))
+    if (curRel && liveText !== null && /\.md$/i.test(curRel) && !merged.some((f) => f.rel === curRel)) {
+      merged.push({ rel: curRel, text: liveText })
+    }
+    const { entries } = collectCrossRefs(merged, curRel)
+    setXrefEntries(entries)
+    editor.current?.setXrefs(entries)
+  }, [])
+
   const onEdit = useCallback(() => {
     now.current.save = 'dirty'
     setSave('dirty')
+    recomputeXrefs()
     if (saveTimer.current) clearTimeout(saveTimer.current)
     // 外部変更バナーが出ている間は、自動で上書き保存しない
     if (now.current.external !== null) return
     saveTimer.current = setTimeout(() => void saveNow(), AUTOSAVE_MS)
-  }, [saveNow])
+  }, [saveNow, recomputeXrefs])
 
   /** ウィンドウを閉じる前に未保存の変更をフラッシュする */
   useEffect(() => {
@@ -266,8 +302,16 @@ export function App() {
       api.file.watch(file)
       editor.current?.focus()
       void restoreTranslations(file)
+      // タブ切替で消えた進行中ジョブの目印を本文から復元する
+      for (const j of now.current.jobs) {
+        if (j.file === file && j.task !== 'audit') {
+          const loc = editor.current?.find(j.original)
+          if (loc) editor.current?.markPending(j.id, loc.from, loc.to)
+        }
+      }
+      recomputeXrefs()
     },
-    [ensureSaved, restoreTranslations]
+    [ensureSaved, restoreTranslations, recomputeXrefs]
   )
 
   const closeFile = useCallback(() => {
@@ -295,6 +339,18 @@ export function App() {
     [ensureSaved, openFile, closeFile]
   )
 
+  const refreshCites = useCallback(async () => {
+    try {
+      const [list, files] = await Promise.all([api.cite.list(), api.xref.files()])
+      setCiteList(list)
+      xrefFilesRef.current = files
+      recomputeXrefs(files)
+      window.dispatchEvent(new Event('manuscriptor:cite-updated'))
+    } catch {
+      // 読めなくても継続
+    }
+  }, [recomputeXrefs])
+
   const showWorkspace = useCallback(
     async (info: WorkspaceInfo | null, preferFile?: string) => {
       if (!info) return
@@ -305,13 +361,243 @@ export function App() {
       const target = info.files.find((f) => f.path === preferFile) ?? info.files[0]
       if (target) await openFile(target.path)
       else closeFile()
+      void refreshCites()
     },
-    [openFile, closeFile]
+    [openFile, closeFile, refreshCites]
   )
 
   const refreshWs = useCallback(async () => {
     const info = await api.workspace.refresh()
     if (info) setWs(info)
+    void refreshCites()
+  }, [refreshCites])
+
+  const importCitations = useCallback(
+    async (inputs: CiteImportInput[], insertIntoEditor: boolean) => {
+      if (!now.current.ws || inputs.length === 0) return
+      setCiteBusy(true)
+      const insertedKeys: string[] = []
+      const errors: string[] = []
+      let added = 0
+      let duplicates = 0
+      let provisional = 0
+      let lastKey: string | null = null
+      let lastBib = 'references.bib'
+      try {
+        for (const inp of inputs) {
+          const r = await api.cite.import(inp)
+          if (r.ok) {
+            lastKey = r.entry.key
+            lastBib = r.bibFile
+            insertedKeys.push(r.entry.key)
+            if (r.duplicate) duplicates++
+            else {
+              added += r.addedCount ?? 1
+              if (r.provisional) provisional++
+            }
+          } else {
+            errors.push(r.error)
+          }
+        }
+        if (lastKey) {
+          setRecentCiteKey(lastKey)
+          setTimeout(() => setRecentCiteKey((k) => (k === lastKey ? null : k)), 4000)
+          await refreshWs()
+          if (insertIntoEditor && now.current.current && editor.current) {
+            const citeText = `[${insertedKeys.map((k) => `@${k}`).join('; ')}]`
+            editor.current.insertText(citeText)
+            flash(
+              provisional > 0
+                ? `${citeText} を仮登録しました（右クリックから AI で書誌情報を整えられます）`
+                : added > 0
+                  ? `${lastBib} に文献を登録し、${citeText} を挿入しました`
+                  : `登録済みの文献 ${citeText} を挿入しました`
+            )
+          } else if (provisional > 0) {
+            flash(`${lastBib} に仮登録しました（@${lastKey}）— 右クリックから AI で整形できます`)
+          } else if (added > 0) {
+            flash(`${lastBib} に文献を追加しました（@${lastKey}${added > 1 ? ` ほか ${added - 1} 件` : ''}）`)
+          } else if (duplicates > 0) {
+            flash(`すでに登録済みの文献です（@${lastKey}）`)
+          }
+        }
+        if (errors.length > 0) flash(`文献を取り込めませんでした: ${errors[0]}`)
+      } finally {
+        setCiteBusy(false)
+      }
+    },
+    [flash, refreshWs]
+  )
+
+  const formatCitation = useCallback(
+    async (key: string) => {
+      if (!now.current.ws) return
+      setPanelOpen(true)
+      setFormattingCiteKey(key)
+      try {
+        const id = await api.cite.format(key)
+        setChatLog((log) => [
+          ...log,
+          { id: `req:${id}`, role: 'user', label: '書誌情報の整形依頼', text: `@${key} の BibTeX を整える`, createdAt: Date.now() },
+          { id: `pending:${id}`, role: 'agent', label: '書誌整形', text: 'PDF・URL から書誌情報を確認中…', pending: true, createdAt: Date.now() }
+        ])
+        flash(`@${key} の書誌情報を AI で整形しています…`)
+      } catch (e) {
+        setFormattingCiteKey((k) => (k === key ? null : k))
+        flash(`書誌情報の整形を始められませんでした: ${(e as Error).message}`)
+      }
+    },
+    [flash]
+  )
+
+  const importAndFormatUrl = useCallback(
+    async (url: string) => {
+      if (!now.current.ws) return
+      setCiteBusy(true)
+      try {
+        const r = await api.cite.import({ kind: 'url', url })
+        if (!r.ok) {
+          flash(`文献を取り込めませんでした: ${r.error}`)
+          return
+        }
+        if (now.current.current && editor.current) {
+          editor.current.insertText(`[@${r.entry.key}]`)
+        }
+        await refreshWs()
+        await formatCitation(r.entry.key)
+      } finally {
+        setCiteBusy(false)
+      }
+    },
+    [flash, formatCitation, refreshWs]
+  )
+
+  useEffect(
+    () =>
+      api.cite.onFormatted((ev) => {
+        setFormattingCiteKey((k) => (k === ev.oldKey ? null : k))
+        setRecentCiteKey(ev.newKey)
+        setTimeout(() => setRecentCiteKey((k) => (k === ev.newKey ? null : k)), 4000)
+        if (ev.oldKey !== ev.newKey && editor.current) {
+          editor.current.replaceCiteKey(ev.oldKey, ev.newKey)
+        }
+        setChatLog((log) => [
+          ...log.filter((m) => !(m.pending && m.label === '書誌整形')),
+          {
+            id: `cite:${Date.now().toString(36)}`,
+            role: 'agent',
+            label: '書誌整形の結果',
+            text: `${ev.bibFile} を更新しました（@${ev.newKey}${ev.entry.title ? `: ${ev.entry.title}` : ''}）`,
+            createdAt: Date.now()
+          }
+        ])
+        void refreshWs()
+        flash(
+          ev.oldKey !== ev.newKey
+            ? `書誌情報を整形し、@${ev.oldKey} → @${ev.newKey} に更新しました`
+            : `文献 @${ev.newKey} の書誌情報を整形しました`
+        )
+      }),
+    [flash, refreshWs]
+  )
+
+  const insertCitation = useCallback(
+    (entry: CiteEntry) => {
+      const text = `[@${entry.key}]`
+      if (now.current.current && editor.current) {
+        editor.current.insertText(text)
+        flash(`${text} を挿入しました`)
+      } else {
+        void navigator.clipboard.writeText(text)
+        flash(`${text} をコピーしました`)
+      }
+    },
+    [flash]
+  )
+
+  const copyCitationKey = useCallback(
+    (entry: CiteEntry) => {
+      const text = `[@${entry.key}]`
+      void navigator.clipboard.writeText(text)
+      flash(`${text} をコピーしました`)
+    },
+    [flash]
+  )
+
+  const insertXref = useCallback(
+    (entry: XrefEntry) => {
+      const text = `@${entry.id}`
+      if (now.current.current && editor.current) {
+        editor.current.insertText(text)
+        flash(`${text}（${entry.label}）を挿入しました`)
+      } else {
+        void navigator.clipboard.writeText(text)
+        flash(`${text} をコピーしました`)
+      }
+    },
+    [flash]
+  )
+
+  const jumpToXref = useCallback(
+    async (entry: XrefEntry) => {
+      const wsCur = now.current.ws
+      if (!wsCur) return
+      const hit = wsCur.files.find((f) => f.rel === entry.file)
+      if (!hit) return
+      if (now.current.current !== hit.path) await openFile(hit.path)
+      setTimeout(() => editor.current?.scrollToLine(entry.line), 30)
+    },
+    [openFile]
+  )
+
+  const finishDocxImport = useCallback(
+    async (r: DocxImportResult) => {
+      if (!r.ok) {
+        if (!r.canceled && r.error) flash(r.error)
+        return
+      }
+      await refreshWs()
+      await openFile(r.file)
+      const notes: string[] = []
+      if (r.textBoxes > 0) notes.push(`テキストボックス ${r.textBoxes} 件`)
+      if (r.comments > 0) notes.push(`コメント ${r.comments} 件`)
+      flash(`Word を変換して開きました: ${baseName(r.file)}${notes.length ? `（${notes.join('・')}を保持）` : ''}`)
+    },
+    [flash, openFile, refreshWs]
+  )
+
+  const importDocxDialog = useCallback(async () => {
+    if (!now.current.ws) {
+      flash('先に原稿フォルダを開いてください')
+      return
+    }
+    flash('Word（.docx）を Markdown に変換しています…')
+    await finishDocxImport(await api.docx.importDialog())
+  }, [finishDocxImport, flash])
+
+  const importDocxFile = useCallback(
+    async (docxPath: string) => {
+      if (!now.current.ws) {
+        flash('先に原稿フォルダを開いてください')
+        return
+      }
+      flash(`Word（${baseName(docxPath)}）を Markdown に変換しています…`)
+      await finishDocxImport(await api.docx.importFile(docxPath))
+    },
+    [finishDocxImport, flash]
+  )
+
+  // Electron で PDF 等をウィンドウ外枠にドロップした際のページ遷移を防ぐ
+  useEffect(() => {
+    const prevent = (e: DragEvent): void => {
+      if (e.dataTransfer?.types.includes('Files')) e.preventDefault()
+    }
+    window.addEventListener('dragover', prevent)
+    window.addEventListener('drop', prevent)
+    return () => {
+      window.removeEventListener('dragover', prevent)
+      window.removeEventListener('drop', prevent)
+    }
   }, [])
 
   const openFolder = useCallback(async () => {
@@ -384,17 +670,19 @@ export function App() {
   /** 結果を本文に入れ、訳文として記録する */
   const applyJob = useCallback(
     (job: Job, text: string, mode: ApplyMode, auto: boolean): void => {
-      const range = editor.current?.apply(job.id, text, mode, true)
-      setJobs((js) => js.filter((j) => j.id !== job.id))
+      const range = editor.current?.apply(job.id, text, mode, true, job.original)
       if (!range) {
+        // 元の範囲が見つからない場合も結果を捨てず、確認カードを残しつつコピーする
         void navigator.clipboard.writeText(text)
-        flash('元の範囲が見つからないので、コピーしました')
+        setJobs((js) => js.map((j) => (j.id === job.id ? { ...j, result: text, mode: 'card' } : j)))
+        flash('元の範囲が見つからないため、確認カードに表示してコピーしました')
         return
       }
+      setJobs((js) => js.filter((j) => j.id !== job.id))
       void api.provenance.add({ id: job.id, file: job.file, source: job.original, text, task: job.task })
       setHistoryTick((n) => n + 1)
       // 自動で入れたときは、右のパネルで打っているかもしれないので、カーソルを奪わない
-      if (auto) flash(`${TASK_DONE[job.task]}を反映しました（⌘Z で戻せます）`)
+      if (auto) flash(`${TASK_DONE[job.task]}を反映しました（${mod('Z')} で戻せます）`)
       else editor.current?.focus()
     },
     [flash]
@@ -552,10 +840,10 @@ export function App() {
   )
 
   const sendChatMessage = useCallback(
-    (text: string) => {
+    async (text: string) => {
       setPanelOpen(true)
+      await api.agent.message(text)
       setChatLog((log) => [...log, { id: `msg:${Date.now().toString(36)}`, role: 'user', label: 'メッセージ', text, createdAt: Date.now() }])
-      api.agent.write(text + '\r')
     },
     []
   )
@@ -626,6 +914,7 @@ export function App() {
       try {
         const r = await api.agent.candidates(input)
         if (r.via === 'history') waitFor(key, { phase: 'history', session: r.session.title, startedAt: Date.now() }, r.id)
+        else if (r.via === 'direct') waitFor(key, { phase: 'direct', session: null, startedAt: Date.now() }, r.id)
         else setCand((c) => (c && c.key === key ? { ...c, phase: 'none', reason: r.reason } : c))
       } catch (e) {
         setCand((c) => (c && c.key === key ? { ...c, phase: 'error', reason: (e as Error).message } : c))
@@ -681,8 +970,9 @@ export function App() {
         else if (cmd === 'export') {
           if (now.current.current) setExportOpen(true)
           else flash('先に書き出す原稿を開いてください')
-        }
+        } else if (cmd === 'import-docx') void importDocxDialog()
         else if (cmd === 'toggle-agent') setPanelOpen((o) => !o)
+        else if (typeof cmd === 'object') setSettingsAgent(cmd.settingsAgent)
         else if (cmd === 'history-panel') setHistoryOpen((o) => !o)
         else if (cmd === 'consistency') {
           if (now.current.ws) setConsistencyKey((k) => k + 1)
@@ -700,7 +990,7 @@ export function App() {
           else flash('先にフォルダを開いてください')
         } else void runTask(cmd)
       }),
-    [openFolder, openSample, saveNow, runTask, flash]
+    [openFolder, openSample, saveNow, runTask, flash, importDocxDialog]
   )
 
   const resizePanel = (w: number): void => {
@@ -728,9 +1018,10 @@ export function App() {
         <span className="brand">Manuscriptor</span>
         {fileRel && <span className="crumb">{fileRel}</span>}
         <span className="spacer" />
-        <button className={panelOpen ? 'toggle on' : 'toggle'} onClick={() => setPanelOpen((o) => !o)} title="⌘J">
+        <button className={panelOpen ? 'toggle on' : 'toggle'} onClick={() => setPanelOpen((o) => !o)} title={mod('J')}>
           {currentAgentLabel}
         </button>
+        <button className="ghost" onClick={() => setSettingsAgent(settings?.agent ?? 'claude')}>エージェント設定</button>
       </header>
 
       <div className="main">
@@ -765,7 +1056,24 @@ export function App() {
                 else closeFile()
               }
             }}
+            onImportDocx={(p) => void importDocxFile(p)}
             onError={flash}
+            footer={
+              <BibPanel
+                list={citeList}
+                xrefs={xrefEntries}
+                busy={citeBusy}
+                recentKey={recentCiteKey}
+                formattingKey={formattingCiteKey}
+                onRefresh={() => void refreshCites()}
+                onImport={importCitations}
+                onFormat={(e) => void formatCitation(e.key)}
+                onInsert={insertCitation}
+                onCopyKey={copyCitationKey}
+                onInsertXref={insertXref}
+                onJumpXref={(x) => void jumpToXref(x)}
+              />
+            }
           />
         )}
 
@@ -822,12 +1130,47 @@ export function App() {
               </button>
             </div>
           )}
-          <div className="editor-area" style={{ display: current ? 'block' : 'none' }}>
+          <div
+            className={`editor-area${editorDragOver ? ' cite-drag-over' : ''}`}
+            style={{ display: current ? 'block' : 'none' }}
+            onDragOver={(e: ReactDragEvent) => {
+              if (!hasCiteDrop(e.dataTransfer)) return
+              e.preventDefault()
+              e.dataTransfer.dropEffect = 'copy'
+              if (!editorDragOver) setEditorDragOver(true)
+            }}
+            onDragLeave={(e: ReactDragEvent) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+              setEditorDragOver(false)
+            }}
+            onDrop={(e: ReactDragEvent) => {
+              if (!hasCiteDrop(e.dataTransfer)) return
+              const docxFiles = extractDocxDrops(e.dataTransfer)
+              if (docxFiles.length > 0) {
+                e.preventDefault()
+                e.stopPropagation()
+                setEditorDragOver(false)
+                void importDocxFile(docxFiles[0])
+                return
+              }
+              const inputs = extractDropInputs(e.dataTransfer)
+              if (inputs.length === 0) return
+              e.preventDefault()
+              e.stopPropagation()
+              setEditorDragOver(false)
+              void importCitations(inputs, true)
+            }}
+          >
+            {editorDragOver && (
+              <div className="editor-drop-banner">ドロップで文献登録（PDF・URL・DOI）または Word（.docx）を Markdown 変換</div>
+            )}
             <Editor
               ref={editor}
               onEdit={onEdit}
               onAction={(t, m) => void runTask(t, m)}
               onCandidates={(w) => void startCandidates(w)}
+              onFormatCite={(k) => void formatCitation(k)}
+              onImportAndFormatUrl={(u) => void importAndFormatUrl(u)}
               onStats={setStats}
               onLayout={onLayout}
               overlay={
@@ -850,7 +1193,7 @@ export function App() {
               <ol>
                 <li>原稿の .md があるフォルダを開く</li>
                 <li>日本語で書く（自動で保存されます）</li>
-                <li>英訳したい所を選んで右クリック →「英訳して反映」（⌘⇧E）</li>
+                <li>英訳したい所を選んで右クリック →「英訳して反映」（{modShift('E')}）</li>
                 <li>訳された英単語をクリック →「ほかの候補」で、訳したときの会話から 3 つの候補</li>
               </ol>
               <div className="welcome-actions">
@@ -892,6 +1235,7 @@ export function App() {
                   job={job}
                   here={job.file === current}
                   agentStatus={agentState.status}
+                  setupReason={agentState.setupReason}
                   onApply={(mode) => job.result && applyJob(job, job.result, mode, false)}
                   onRetranslate={() => void retranslateJob(job)}
                   onCopy={() => {
@@ -955,12 +1299,27 @@ export function App() {
           width={panelWidth}
           chatLog={chatLog}
           onSendMessage={sendChatMessage}
+          onSettings={setSettingsAgent}
           onQuickTask={(t) => void runTask(t)}
           onClose={() => setPanelOpen(false)}
           onResize={resizePanel}
           onError={flash}
         />
       </div>
+      {settings && settingsAgent && (
+        <AgentSettings
+          key={settingsAgent}
+          initialAgent={settingsAgent}
+          settings={settings}
+          agents={agents}
+          state={agentState}
+          onRestart={() => {
+            setPanelOpen(true)
+            agentPanel.current?.newChat()
+          }}
+          onClose={() => setSettingsAgent(null)}
+        />
+      )}
     </div>
   )
 }

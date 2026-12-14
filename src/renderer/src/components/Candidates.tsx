@@ -5,12 +5,13 @@ import type { Candidate } from '../../../shared/types'
  * 英単語の「ほかの候補」の窓の状態。
  * - checking: 訳したときの会話を探している
  * - history: 見つかった会話の続き（分岐）で、候補を作っている
- * - none: 会話が見つからない。新しい会話で聞くかを選ぶ
+ * - direct: 裏で単発実行して候補を作っている
+ * - none: 会話が見つからず、裏実行もできない。新しい会話で聞くかを選ぶ
  * - chat: 新しい会話（右のパネル）で候補を作っている
  * - ready: 候補が届いた
  * - error: うまくいかなかった
  */
-export type CandPhase = 'checking' | 'history' | 'none' | 'chat' | 'ready' | 'error'
+export type CandPhase = 'checking' | 'history' | 'direct' | 'none' | 'chat' | 'ready' | 'error'
 
 export interface CandState {
   key: string
@@ -41,7 +42,7 @@ export function CandidatesPopover({ st, onPick, onNewChat, onAddGlossary, onClos
 
   // 待っている間、経った秒を出す
   useEffect(() => {
-    if (st.phase !== 'history' && st.phase !== 'chat' && st.phase !== 'checking') return
+    if (st.phase !== 'history' && st.phase !== 'direct' && st.phase !== 'chat' && st.phase !== 'checking') return
     const t = setInterval(() => tick((n) => n + 1), 1000)
     return () => clearInterval(t)
   }, [st.phase])
@@ -84,13 +85,18 @@ export function CandidatesPopover({ st, onPick, onNewChat, onAddGlossary, onClos
 
       {st.phase === 'checking' && <div className="cand-note">訳したときの会話を探しています…</div>}
 
-      {(st.phase === 'history' || st.phase === 'chat') && (
+      {(st.phase === 'history' || st.phase === 'direct' || st.phase === 'chat') && (
         <div className="cand-note">
           <span className="spinner" />
           {st.phase === 'history' ? (
             <>
               訳したときの会話{st.session ? `「${st.session}」` : ''}の続きで考えています（{secs} 秒）
-              <div className="cand-faint">元の会話は変えずに、分岐して聞いています</div>
+              <div className="cand-faint">元の会話は変えずに聞いています</div>
+            </>
+          ) : st.phase === 'direct' ? (
+            <>
+              ほかの候補を考えています（{secs} 秒）
+              <div className="cand-faint">右のパネルの会話は変えずに裏で聞いています</div>
             </>
           ) : (
             <>右のパネルの新しい会話で考えています（{secs} 秒）</>

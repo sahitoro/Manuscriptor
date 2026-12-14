@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { Provenance } from '../../../shared/types'
+import { mod, modShift } from '../platform'
 import type { EditorHandle } from './Editor'
 
 const api = window.manuscriptor
@@ -81,7 +82,7 @@ export function HistoryPanel({ file, editor, version, refreshKey, onClose, onMes
         onMessage('本文に訳文が見つかりません（書き換えられたようです）')
         return
       }
-      if (editor.replaceText(loc.from, loc.to, e.source)) onMessage('原文に戻しました（⌘Z で取り消せます）')
+      if (editor.replaceText(loc.from, loc.to, e.source)) onMessage(`原文に戻しました（${mod('Z')} で取り消せます）`)
     },
     [editor, onMessage]
   )
@@ -101,7 +102,7 @@ export function HistoryPanel({ file, editor, version, refreshKey, onClose, onMes
         <span className="history-title">変更履歴</span>
         <span className="muted">{file ? `${rows.length} 件（新しい順）` : 'ファイルを開いてください'}</span>
         <span className="spacer" />
-        <button className="ghost" onClick={onClose} title="閉じる（⌘⇧Y）">
+        <button className="ghost" onClick={onClose} title={`閉じる（${modShift('Y')}）`}>
           ×
         </button>
       </div>
@@ -122,7 +123,7 @@ export function HistoryPanel({ file, editor, version, refreshKey, onClose, onMes
               {!loc && <span className="history-note">本文に見つかりません（書き換えたか、取り消しました）</span>}
             </div>
             <div className="history-actions">
-              <button disabled={!loc} onClick={() => revert(e, text)} title="本文の訳文を、原文に置き換える（⌘Z で取り消せます）">
+              <button disabled={!loc} onClick={() => revert(e, text)} title={`本文の訳文を、原文に置き換える（${mod('Z')} で取り消せます）`}>
                 原文に戻す
               </button>
               <button disabled={!loc} onClick={() => go(text)} title="本文のその場所へ移動する">

@@ -64,9 +64,10 @@ async function codexFiles(): Promise<Candidate[]> {
   return out
 }
 
-/** パスの書き方のゆれ（exFAT の NFD、JSON の \/ など）をまとめて探す */
+/** パスの書き方のゆれ（exFAT の NFD、Windows の \ と /、JSON の \/ など）をまとめて探す */
 function needles(text: string): string[] {
   const forms = new Set([text, text.normalize('NFC'), text.normalize('NFD')])
+  if (text.includes('\\')) forms.add(text.replace(/\\/g, '/'))
   for (const f of [...forms]) forms.add(JSON.stringify(f).slice(1, -1)) // JSON の中の書き方（\" や \\u など）
   return [...forms]
 }
@@ -147,7 +148,7 @@ const TASK_TITLE: Record<string, string> = {
 
 /** Manuscriptor の依頼で始まった会話の見出し（/manuscriptor:translate や「…skills/translate/SKILL.md を読み…」） */
 function taskTitle(text: string): string | null {
-  const m = /^\/?manuscriptor:(\w+)/.exec(text) ?? (text.startsWith('Manuscriptor からの依頼') ? /skills\/(\w+)\/SKILL\.md/.exec(text) : null)
+  const m = /^\/?manuscriptor:(\w+)/.exec(text) ?? (text.startsWith('Manuscriptor からの依頼') ? /skills[\\/](\w+)[\\/]SKILL\.md/.exec(text) : null)
   if (!m) return null
   return `${TASK_TITLE[m[1]] ?? m[1]}（Manuscriptor の依頼から）`
 }

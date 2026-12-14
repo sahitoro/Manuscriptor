@@ -120,15 +120,36 @@ export function appCheck(source: string, result: string, withNumbers: boolean): 
 
 let pythonCache: string | null | undefined
 
-/** 使える python3 を探す。Xcode の CLT が無い mac の /usr/bin/python3 は、入れる画面を出すので使わない */
+/** 使える python3 を探す。Xcode の CLT が無い mac の /usr/bin/python3 や Windows Store スタブは避ける */
 function findPython(): Promise<string | null> {
   if (pythonCache !== undefined) return Promise.resolve(pythonCache)
-  const candidates = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3']
   return new Promise((resolve) => {
     const done = (p: string | null): void => {
       pythonCache = p
       resolve(p)
     }
+    if (process.platform === 'win32') {
+      const pathDirs = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean)
+      const candidates: string[] = []
+      for (const dir of pathDirs) {
+        if (/\\Microsoft\\WindowsApps$/i.test(dir.replace(/\\+$/, ''))) continue
+        for (const name of ['python.exe', 'python3.exe']) {
+          const full = path.join(dir, name)
+          if (fs.existsSync(full)) candidates.push(full)
+        }
+      }
+      const tryNext = (idx: number): void => {
+        if (idx >= candidates.length) return done(null)
+        const cand = candidates[idx]
+        execFile(cand, ['--version'], { timeout: 3000, windowsHide: true }, (err) => {
+          if (!err) done(cand)
+          else tryNext(idx + 1)
+        })
+      }
+      tryNext(0)
+      return
+    }
+    const candidates = ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3']
     for (const c of candidates.slice(0, 2)) if (fs.existsSync(c)) return done(c)
     if (process.platform !== 'darwin') return done(fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : null)
     execFile('/usr/bin/xcode-select', ['-p'], { timeout: 3000 }, (err) => done(!err && fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : null))
@@ -157,7 +178,7 @@ async function runVerify(pluginDir: string, source: string, draft: string): Prom
       execFile(
         py,
         ['-B', script, '--source', ja, '--draft', en, '--json'],
-        { timeout: VERIFY_TIMEOUT_MS, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, maxBuffer: 4 * 1024 * 1024 },
+        { timeout: VERIFY_TIMEOUT_MS, env: { ...process.env, PYTHONIOENCODING: 'utf-8' }, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
         (_err, stdout) => resolve(stdout ? String(stdout) : null) // 終了コード 1 は「要確認」なので、出力があれば読む
       )
     })

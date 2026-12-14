@@ -77,11 +77,12 @@ Manuscriptor は Electron のアプリです。Jade の最初の版（Electron +
 | | 起動 | 依頼の渡し方 | 起動の合図 | 過去の会話 | 裏で候補を聞く |
 |---|---|---|---|---|---|
 | Claude Code | `claude --plugin-dir <plugin> --add-dir <handoff> --settings … --append-system-prompt-file … [--mcp-config …] [--resume <id> [--fork-session]]` | `/manuscriptor:<task>` | SessionStart フック | `~/.claude/projects/*/*.jsonl` | `claude -p --resume <id> --fork-session --no-session-persistence …` |
-| Codex | `codex [resume\|fork <id>] -C <cwd> --add-dir <handoff> [-c mcp_servers.…]` | SKILL.md を読ませる | なし（人が「送る」） | `~/.codex/sessions/**/rollout-*.jsonl` | `codex exec resume <id> -o <結果> …` |
+| Codex | `codex [resume\|fork <id>] -C <cwd> --add-dir <handoff> [-c mcp_servers.…]` | SKILL.md を読ませる | なし（手動で準備を確認） | `~/.codex/sessions/**/rollout-*.jsonl` | `codex exec resume <id> -o <結果> …` |
 | Antigravity | `agy --add-dir <handoff> [--conversation <id>]` | SKILL.md を読ませる | なし | 探さない | できない |
 | カスタム | 設定したコマンド | SKILL.md を読ませる | なし | 探さない | できない |
 
-- どれも `$SHELL -l -i -c "<起動>; exec $SHELL -l -i"` で起こします。Finder から起動しても `PATH` が通り、エージェントを終えると同じフォルダのシェルに戻ります（状態は「シェル」。次の依頼で起こし直します）。
+- macOS ではログインシェルから起動し、終了後はシェルに戻ります。Windows では ConPTY で PowerShell を起動し、CLI の終了とともに閉じます。
+- 推論の強さはエージェントごとに保存し、起動時に Claude Code と Antigravity には `--effort`、Codex には `-c model_reasoning_effort=…` で渡します。既定とカスタムでは追加しません。進行中の会話には起動時の値を表示します。
 - エージェントの切り替え・新しい会話・過去の会話を開くと、前の PTY を止めて新しく起こします。止めた PTY から後で届く出力と終了は無視します（新しい画面と状態を上書きしないように）。
 - 入っているかは、ログインシェルの `PATH` で確かめます（パネルの選択肢に「入っていません」と出ます）。
 - 環境変数から、親の Claude Code のセッションの変数（`CLAUDECODE` など）を除きます。Manuscriptor を Claude Code の中から起こしたときに、入れ子として扱われないためです。
@@ -95,7 +96,7 @@ Manuscriptor は Electron のアプリです。Jade の最初の版（Electron +
 ### いつ打ち込むか
 
 - 打ち込むのは、SessionStart のフックで `ready-<合言葉>` が置かれ、端末の書き出しが 0.35 秒止まってからだけです。
-- 時間で決め打ちはしません。初回の設定・ログイン・フォルダの信頼の画面に Enter が入ってしまうためです（2026-12-12 に実際に起きました）。15 秒たってもフックが来なければ「設定待ち」と出し、人が「今すぐ送る」を押せるようにします。フックの無いエージェントは最初から「設定待ち」で、人が「送る」を押します。
+- 初回の設定・ログイン・フォルダの信頼の画面に Enter が入らないよう、時間だけで送信を開始しません。15 秒たってもフックが来ない場合や、フックのない CLI では「入力準備OK」または「確認して○件送信」で準備完了を知らせます。
 - フックは、この PTY だけが持つ合言葉（環境変数 `MANUSCRIPTOR_SESSION`）を確かめてから印を置きます。同じ設定で別の claude（`claude -p` など）を動かしても、取り違えません。
 - フックの入力（JSON）を印に書くので、`session_id` から今の会話の id が分かります。`/clear` で会話が替わったときも読み直します。
 - 文字と Enter は分けて送ります。同じかたまりで送ると、貼り付けとして扱われて送信されないことがあるためです。

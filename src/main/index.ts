@@ -19,9 +19,11 @@ import type {
   AppState,
   CandidatesInput,
   CandidatesStart,
+  CiteImportInput,
   ConsistencyInput,
   ConsistencyResult,
   ContextMenuItem,
+  DocxImportResult,
   ExportCheck,
   ExportFormat,
   ExportInput,
@@ -33,12 +35,15 @@ import type {
   SessionInfo
 } from '../shared/types'
 import { AgentSession, Handoff, runHeadless } from './agent'
+import { normalizeEfforts, normalizeModels } from '../shared/effort'
 import { checkFidelity } from './fidelity'
 import { check as checkExport, EXT as EXPORT_EXT, findTools, missingMessage, runExport } from './export'
+import { importDocxToMarkdown } from './docx-import'
+import type { XrefFileInput } from '../shared/xref'
 import { type LaunchContext, listAgents, PROFILES, readMagiMcp } from './agents'
 import { ProvenanceStore } from './provenance'
 import { findSessionByText, findSessions, locateSession } from './sessions'
-import { listCitations } from './bib'
+import { extractBibtexBlock, findRawBibEntry, importCitation, listCitations, replaceBibEntry } from './bib'
 import { checkConsistency } from './consistency'
 import { Workspace } from './workspace'
 
@@ -66,7 +71,15 @@ let termSize = { cols: 80, rows: 24 }
 /** 依頼の id → 誰が・どの会話で扱ったか（訳の出どころを記録するため） */
 const requests = new Map<
   string,
-  { agent: AgentId; session: AgentSession; sessionId: string | null; cwd: string; task?: AgentTask; source?: string }
+  {
+    agent: AgentId
+    session: AgentSession
+    sessionId: string | null
+    cwd: string
+    task?: AgentTask
+    source?: string
+    citeFormat?: { oldKey: string; bibFile: string; relBib: string }
+  }
 >()
 /** 結果を本文に入れる前に、原文と照らし合わせるタスク */
 const CHECKED_TASKS = new Set<AgentTask>(['translate', 'materials-ja-en', 'polish'])
@@ -100,6 +113,8 @@ function settings(): AppSettings {
   const magiFound = readMagiMcp() !== null
   return {
     agent: st.agent ?? 'claude',
+    models: normalizeModels(st.models),
+    efforts: normalizeEfforts(st.efforts),
     customCommand: st.customCommand ?? '',
     resultMode: st.resultMode ?? 'auto-replace',
     magi: magiFound && (st.magi ?? true),
@@ -113,13 +128,17 @@ function setSettings(patch: Partial<AppSettings>): AppSettings {
   const keys = ['agent', 'customCommand', 'resultMode', 'magi'] as const
   const picked: Partial<AppState> = {}
   for (const k of keys) if (patch[k] !== undefined) Object.assign(picked, { [k]: patch[k] })
+  if (patch.models) picked.models = normalizeModels(patch.models)
+  if (patch.efforts) picked.efforts = normalizeEfforts(patch.efforts)
+  if ((picked.agent ?? before.agent) === 'custom' && !(picked.customCommand ?? before.customCommand).trim()) {
+    throw new Error('起動コマンドを入力してください')
+  }
   saveState(picked)
   const after = settings()
   // エージェントの種類・起動コマンド・MCP が変わったら、起こし直す（動いていなければ、次に使うときに起こす）
-  if (agent && (before.agent !== after.agent || before.customCommand !== after.customCommand || before.magi !== after.magi)) {
+  if (agent && (before.agent !== after.agent || (after.agent === 'custom' && before.customCommand !== after.customCommand) || before.magi !== after.magi)) {
     if (agent.status === 'stopped' || agent.status === 'exited') {
-      agent.kill()
-      agent = null
+      stopAgent()
       sendState({ agent: after.agent, status: 'stopped', sessionId: null })
     } else {
       started(newSession(after.agent, workspace.root ?? app.getPath('home')))
@@ -136,7 +155,7 @@ function sendState(s: AgentSessionState): void {
   win?.webContents.send('agent:state', s)
 }
 
-function launchContext(cwd: string, resume?: LaunchContext['resume']): LaunchContext {
+function launchContext(agentId: AgentId, cwd: string, resume?: LaunchContext['resume']): LaunchContext {
   const s = settings()
   return {
     pluginDir: resource('plugin'),
@@ -144,18 +163,32 @@ function launchContext(cwd: string, resume?: LaunchContext['resume']): LaunchCon
     workspace: workspace.root ?? app.getPath('home'),
     cwd,
     resume,
+    model: s.models[agentId],
+    effort: s.efforts[agentId],
     mcp: s.magi ? readMagiMcp() : null,
     customCommand: s.customCommand
   }
 }
 
+const closingTerminals = new Set<Promise<void>>()
+
+function stopAgent(): void {
+  if (!agent) return
+  const closed = agent.kill()
+  agent = null
+  if (process.platform === 'win32') {
+    closingTerminals.add(closed)
+    void closed.then(() => closingTerminals.delete(closed))
+  }
+}
+
 function newSession(agentId: AgentId, cwd: string, resume?: LaunchContext['resume']): AgentSession {
-  agent?.kill()
+  stopAgent()
   // 前の会話の画面を消す（ESC c: 端末を初期化）
   win?.webContents.send('agent:data', '\x1bc')
   agent = new AgentSession({
     profile: PROFILES[agentId],
-    ctx: launchContext(cwd, resume),
+    ctx: launchContext(agentId, cwd, resume),
     handoff: handoff!,
     onData: (d) => win?.webContents.send('agent:data', d),
     onState: sendState
@@ -166,7 +199,17 @@ function newSession(agentId: AgentId, cwd: string, resume?: LaunchContext['resum
 /** 今の設定のエージェントを、原稿フォルダで起こす（起きていればそのまま） */
 function ensureAgent(): AgentSession {
   const cwd = workspace.root ?? app.getPath('home')
-  const want = settings().agent
+  const s = settings()
+  const want = s.agent
+  // 進行中の会話はモデル・強さの変更で中断しない。終了後の再起動には最新の設定を使う。
+  if (
+    agent &&
+    ['stopped', 'exited', 'shell'].includes(agent.status) &&
+    ((agent.state.configuredModel ?? agent.state.model ?? '') !== s.models[want] ||
+      (agent.state.configuredEffort ?? agent.state.effort ?? 'default') !== s.efforts[want])
+  ) {
+    return newSession(want, cwd)
+  }
   // 原稿フォルダやエージェントが変わったら、起こし直す（過去の会話を開いている間は、そのフォルダのまま）
   if (agent && agent.agent === want && (agent.cwd === cwd || agent.status !== 'stopped')) return agent
   return newSession(want, cwd)
@@ -192,31 +235,54 @@ function candidatesBody(input: CandidatesInput, source: string | null): string {
 
 async function startCandidates(input: CandidatesInput): Promise<CandidatesStart> {
   const prov = input.provenanceId ? provenance!.get(input.file, input.provenanceId) : null
-  if (!prov) return { via: 'none', reason: 'この語は、Manuscriptor で訳した所として記録されていません' }
-  let sessionId = prov.sessionId
-  if (!sessionId && PROFILES[prov.agent].history) {
-    // 訳したときに会話の id が分からなかった（Codex など）。依頼の id が出てくる会話を探す
-    const found = await findSessionByText(prov.agent, prov.id)
-    if (found) {
-      sessionId = found.id
-      provenance!.put({ ...prov, sessionId: found.id, cwd: found.cwd })
+  let session: SessionInfo | null = null
+  if (prov) {
+    let sessionId = prov.sessionId
+    if (!sessionId && PROFILES[prov.agent].history) {
+      // 訳したときに会話の id が分からなかった（Codex など）。依頼の id が出てくる会話を探す
+      const found = await findSessionByText(prov.agent, prov.id)
+      if (found) {
+        sessionId = found.id
+        provenance!.put({ ...prov, sessionId: found.id, cwd: found.cwd })
+      }
+    }
+    if (sessionId) session = await locateSession(prov.agent, sessionId)
+  }
+
+  // 訳したときの会話が見つかり、そのエージェントが裏実行に対応していれば続きから候補を出す
+  if (prov && session) {
+    const profile = PROFILES[prov.agent]
+    if (profile.headless) {
+      const { id, reqFile, resultFile } = handoff!.writeRequest(
+        'alternatives',
+        { source: input.file, workspace: workspace.root ?? '', word: input.word },
+        candidatesBody(input, prov.source)
+      )
+      const ctx = launchContext(prov.agent, session.cwd)
+      void runHeadless(profile.headless(ctx, session.id, reqFile, resultFile), session.cwd, id, handoff!, (message) =>
+        win?.webContents.send('agent:error', { id, message })
+      )
+      return { via: 'history', id, session }
     }
   }
-  if (!sessionId) return { via: 'none', reason: '訳したときの会話が見つかりません' }
-  const s = await locateSession(prov.agent, sessionId)
-  if (!s) return { via: 'none', reason: '訳したときの会話の記録が見つかりません（消されたか、別のマシンです）' }
-  const profile = PROFILES[prov.agent]
-  if (!profile.headless) return { via: 'none', reason: `${profile.label} では、裏で会話の続きを聞けません` }
+
+  // 訳したときの会話が無い場合でも、現在のエージェントが裏実行に対応していれば自動で候補を出す
+  const curAgent = settings().agent
+  const curProfile = PROFILES[curAgent]
+  if (!curProfile.headless) {
+    return { via: 'none', reason: `${curProfile.label} では、裏で候補を作れません` }
+  }
+  const cwd = workspace.root ?? path.dirname(input.file)
   const { id, reqFile, resultFile } = handoff!.writeRequest(
     'alternatives',
     { source: input.file, workspace: workspace.root ?? '', word: input.word },
-    candidatesBody(input, prov.source)
+    candidatesBody(input, prov?.source ?? null)
   )
-  const ctx = launchContext(s.cwd)
-  void runHeadless(profile.headless(ctx, s.id, reqFile, resultFile), s.cwd, id, handoff!, (message) =>
+  const ctx = launchContext(curAgent, cwd)
+  void runHeadless(curProfile.headless(ctx, null, reqFile, resultFile), cwd, id, handoff!, (message) =>
     win?.webContents.send('agent:error', { id, message })
   )
-  return { via: 'history', id, session: s }
+  return { via: 'direct', id }
 }
 
 // ---- 窓とメニュー ----
@@ -231,15 +297,20 @@ function buildMenu(): void {
     label: p.label,
     type: 'radio',
     checked: s.agent === p.id,
-    click: () => setSettings({ agent: p.id })
+    click: () => {
+      // メニューからでも、送信待ちの依頼や会話の終了を設定画面で確認する。
+      buildMenu()
+      sendMenu({ settingsAgent: p.id })
+    }
   }))
   const modes: [ResultMode, string][] = [
     ['auto-replace', '届いたらすぐ置き換える'],
     ['auto-replace-keep', '届いたらすぐ置き換える（原文を <!-- --> に残す）'],
     ['card', 'カードで確かめてから入れる']
   ]
+  const isMac = process.platform === 'darwin'
   const template: MenuItemConstructorOptions[] = [
-    { role: 'appMenu' },
+    ...(isMac ? [{ role: 'appMenu' as const }] : []),
     {
       label: 'ファイル',
       submenu: [
@@ -248,7 +319,9 @@ function buildMenu(): void {
         { label: 'サンプル原稿を開く', click: () => sendMenu('open-sample') },
         { type: 'separator' },
         { label: '保存', accelerator: 'CmdOrCtrl+S', click: () => sendMenu('save') },
-        { label: '書き出す…（Word・PDF・LaTeX）', accelerator: 'CmdOrCtrl+Shift+X', click: () => sendMenu('export') }
+        { label: 'Word（.docx）を読み込む…', accelerator: 'CmdOrCtrl+Shift+I', click: () => sendMenu('import-docx') },
+        { label: '書き出す…（Word・PDF・LaTeX）', accelerator: 'CmdOrCtrl+Shift+X', click: () => sendMenu('export') },
+        ...(!isMac ? [{ type: 'separator' as const }, { role: 'quit' as const, label: '終了' }] : [])
       ]
     },
     { role: 'editMenu' },
@@ -256,6 +329,7 @@ function buildMenu(): void {
       label: 'エージェント',
       submenu: [
         { label: 'パネルを開く／閉じる', accelerator: 'CmdOrCtrl+J', click: () => sendMenu('toggle-agent') },
+        { label: 'エージェント設定（モデル・推論の強さ）…', click: () => sendMenu({ settingsAgent: s.agent }) },
         { label: '新しい会話', accelerator: 'CmdOrCtrl+Shift+N', click: () => sendMenu('new-chat') },
         { label: 'この文書の過去の会話…', accelerator: 'CmdOrCtrl+Shift+H', click: () => sendMenu('history') },
         { label: '変更履歴（訳文を原文に戻す）', accelerator: 'CmdOrCtrl+Shift+Y', click: () => sendMenu('history-panel') },
@@ -443,8 +517,9 @@ function registerIpc(): void {
     const picked = win ? await dialog.showSaveDialog(win, saveOpts) : await dialog.showSaveDialog(saveOpts)
     if (picked.canceled || !picked.filePath) return { ok: false, canceled: true }
     const output = picked.filePath.toLowerCase().endsWith('.' + ext) ? picked.filePath : picked.filePath + '.' + ext
+    const workspaceFiles = await readWorkspaceMarkdowns()
     const r = await runExport(
-      { file, root: workspace.root, format: input.format, output, csl: input.csl, referenceDoc: input.referenceDoc },
+      { file, root: workspace.root, format: input.format, output, csl: input.csl, referenceDoc: input.referenceDoc, workspaceFiles },
       tools
     )
     if (r.ok) lastExport = output
@@ -453,6 +528,44 @@ function registerIpc(): void {
   ipcMain.on('export:reveal', (_e, output: string) => {
     if (output && output === lastExport) shell.showItemInFolder(output)
   })
+
+  // ---- Word (.docx) → Markdown 取り込み ----
+  ipcMain.handle('docx:importDialog', async (): Promise<DocxImportResult> => {
+    if (!workspace.root) return { ok: false, error: '先に原稿フォルダを開いてください。' }
+    const opts = {
+      title: 'Markdown に変換する Word ファイル（.docx）を選ぶ',
+      properties: ['openFile' as const],
+      filters: [{ name: 'Word', extensions: ['docx'] }]
+    }
+    const r = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true }
+    const res = await importDocxToMarkdown(r.filePaths[0], workspace.root)
+    if (res.ok) win?.webContents.send('workspace:changed')
+    return res
+  })
+  ipcMain.handle('docx:importFile', async (_e, docxPath: string): Promise<DocxImportResult> => {
+    if (!workspace.root) return { ok: false, error: '先に原稿フォルダを開いてください。' }
+    const res = await importDocxToMarkdown(docxPath, workspace.root)
+    if (res.ok) win?.webContents.send('workspace:changed')
+    return res
+  })
+
+  // ---- 図表の自動採番（本文＋SI） ----
+  async function readWorkspaceMarkdowns(): Promise<XrefFileInput[]> {
+    if (!workspace.root) return []
+    const info = await workspace.refresh()
+    const out: XrefFileInput[] = []
+    for (const f of info.files) {
+      if (!/\.md$/i.test(f.rel)) continue
+      try {
+        out.push({ rel: f.rel.replace(/\\/g, '/'), text: await fs.promises.readFile(workspace.inside(f.path), 'utf8') })
+      } catch {
+        // 読めないファイルは飛ばす
+      }
+    }
+    return out
+  }
+  ipcMain.handle('xref:files', () => readWorkspaceMarkdowns())
 
   ipcMain.handle('workspace:openDialog', async () => {
     const r = await dialog.showOpenDialog(win!, {
@@ -523,7 +636,22 @@ function registerIpc(): void {
     return started(ensureAgent())
   })
   ipcMain.on('agent:write', (_e, data: string) => agent?.write(data))
+  ipcMain.handle('agent:message', (_e, text: string) => {
+    const a = ensureAgent()
+    started(a)
+    a.send(text, true)
+  })
   ipcMain.on('agent:flush', () => agent?.forceReady())
+  ipcMain.handle('agent:resend', () => {
+    if (!agent) return false
+    if (agent.resend()) return true
+    const items = agent.takeResendItems()
+    if (items.length === 0) return false
+    const next = newSession(settings().agent, agent.cwd)
+    started(next)
+    for (const item of items) next.send(item.text, item.enter)
+    return true
+  })
   ipcMain.on('agent:resize', (_e, cols: number, rows: number) => {
     termSize = { cols, rows }
     agent?.resize(cols, rows)
@@ -604,6 +732,33 @@ function registerIpc(): void {
     return { issues: checkConsistency(inputs), fileCount: inputs.length, errors }
   })
   ipcMain.handle('cite:list', () => (workspace.root ? listCitations(workspace.root) : { files: 0, entries: [] }))
+  ipcMain.handle('cite:import', (_e, input: CiteImportInput) =>
+    workspace.root ? importCitation(workspace.root, input) : { ok: false, error: '原稿フォルダが開かれていません' }
+  )
+  ipcMain.handle('cite:format', async (_e, key: string) => {
+    if (!workspace.root) throw new Error('原稿フォルダが開かれていません')
+    const found = await findRawBibEntry(workspace.root, key)
+    if (!found) throw new Error(`文献 @${key} が .bib ファイルに見つかりません`)
+    const fields: Record<string, string> = {
+      key,
+      bib_file: found.bibFile,
+      ...(found.entry.sourceFile ? { source_file: found.entry.sourceFile } : {}),
+      ...(found.entry.url || found.entry.doi ? { source_url: found.entry.url || `https://doi.org/${found.entry.doi}` } : {})
+    }
+    const id = requestInPanel('format-bib', fields, found.raw, ensureAgent())
+    const rec = requests.get(id)
+    if (rec) rec.citeFormat = { oldKey: key, bibFile: found.bibFile, relBib: found.relBib }
+    return id
+  })
+  ipcMain.on('cite:openExternal', (_e, doiOrUrl: string) => {
+    const s = doiOrUrl.trim()
+    if (!s) return
+    const url = /^https?:\/\//i.test(s) ? s : `https://doi.org/${s.replace(/^doi:\s*/i, '')}`
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+  })
+  ipcMain.on('cite:openSourceFile', (_e, filePath: string) => {
+    if (filePath && fs.existsSync(filePath)) void shell.openPath(filePath)
+  })
   ipcMain.handle('glossary:add', (_e, ja: string, en: string, note?: string) => workspace.addGlossary(ja, en, note))
 
   ipcMain.handle('ui:contextMenu', (e, items: ContextMenuItem[]) => {
@@ -631,6 +786,28 @@ void app.whenReady().then(() => {
     // 結果が届いたときの会話を、その依頼の会話とする（依頼したときは、まだ起動中で分からないことがある）
     const req = requests.get(r.id)
     if (req?.session.sessionId) req.sessionId = req.session.sessionId
+    if (req?.citeFormat) {
+      const { oldKey, bibFile, relBib } = req.citeFormat
+      const parsed = extractBibtexBlock(r.text)
+      if (!parsed) {
+        win?.webContents.send('agent:error', { id: r.id, message: '整形結果から BibTeX エントリを読み取れませんでした' })
+        return
+      }
+      void replaceBibEntry(bibFile, oldKey, parsed.block)
+        .then(() => {
+          win?.webContents.send('cite:formatted', {
+            oldKey,
+            newKey: parsed.entry.key,
+            entry: { ...parsed.entry, file: relBib },
+            bibFile: relBib
+          })
+          win?.webContents.send('workspace:changed')
+        })
+        .catch((e: Error) => {
+          win?.webContents.send('agent:error', { id: r.id, message: `BibTeX を保存できませんでした: ${e.message}` })
+        })
+      return
+    }
     // 英訳・推敲は、本文に入れる前に、数値・化学式・番号などが変わっていないかを照らし合わせる
     const src = req?.task && CHECKED_TASKS.has(req.task) ? req.source : null
     if (src === null || src === undefined) {
@@ -652,8 +829,7 @@ void app.whenReady().then(() => {
 })
 
 app.on('window-all-closed', () => {
-  agent?.kill()
-  agent = null
+  stopAgent()
   if (process.platform !== 'darwin') app.quit()
 })
 
@@ -661,8 +837,14 @@ app.on('before-quit', () => {
   quitting = true
 })
 
-app.on('will-quit', () => {
-  agent?.kill()
+app.on('will-quit', (event) => {
+  stopAgent()
+  // 切り替え直後の古い端末も含め、ネイティブ側からの終了通知を受け取ってから Electron を終了する。
+  if (closingTerminals.size) {
+    event.preventDefault()
+    void Promise.all(closingTerminals).then(() => app.quit())
+    return
+  }
   handoff?.dispose()
   workspace.unwatch()
 })

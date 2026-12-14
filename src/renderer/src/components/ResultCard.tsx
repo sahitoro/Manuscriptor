@@ -32,6 +32,7 @@ interface Props {
   /** 頼んだファイルを今開いているか（開いていなければ、入れられるのはコピーだけ） */
   here: boolean
   agentStatus: AgentStatus
+  setupReason?: string
   onApply: (mode: ApplyMode) => void
   onRetranslate: () => void
   onCopy: () => void
@@ -88,7 +89,7 @@ function DiffView({ before, after }: { before: string; after: string }) {
   )
 }
 
-export function ResultCard({ job, here, agentStatus, onApply, onRetranslate, onCopy, onDiscard }: Props) {
+export function ResultCard({ job, here, agentStatus, setupReason, onApply, onRetranslate, onCopy, onDiscard }: Props) {
   const waiting = job.result === null
   const conflict = !waiting && job.conflictOriginal !== undefined
   /** 推敲は語の差分で見る（「そのまま」で結果だけに戻せる）。英訳は原文と訳文を並べて見る */
@@ -99,8 +100,12 @@ export function ResultCard({ job, here, agentStatus, onApply, onRetranslate, onC
   const showSide = diffable && view === 'side'
 
   const waitingMessage = (): string => {
-    if (agentStatus === 'setup') return '右のパネルで送信待ちです（準備ができたら「送る」を押してください）。'
-    if (agentStatus === 'starting') return 'エージェントを起動しています…'
+    if (agentStatus === 'setup') {
+      return setupReason
+        ? `右のパネルで送信待ちです（${setupReason}）。確認後「確認して送る」を押してください。`
+        : '右のパネルで送信待ちです。確認後「確認して送る」を押してください。'
+    }
+    if (agentStatus === 'starting') return 'エージェントを起動しています（準備ができしだい自動で送信します）…'
     if (agentStatus === 'stopped' || agentStatus === 'exited') return 'エージェントが停止しています。右のパネルで確認してください。'
     const base = 'エージェントが作業中です。右のパネルで進み具合が見えます。'
     return job.mode !== 'card' && here ? `${base}終わったら、そのまま本文に入れます。` : base

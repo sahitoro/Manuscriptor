@@ -11,6 +11,8 @@ import {
   type PointerEvent as ReactPointerEvent
 } from 'react'
 import type { AgentId, AgentInfo, AgentSessionState, AgentStatus, AppSettings, SessionInfo } from '../../../shared/types'
+import { mod, modShift } from '../platform'
+import { effectiveEffortLabel, modelLabel } from './AgentSettings'
 
 const api = window.manuscriptor
 
@@ -40,7 +42,8 @@ interface Props {
   agents: AgentInfo[]
   width: number
   chatLog: ChatItem[]
-  onSendMessage: (text: string) => void
+  onSendMessage: (text: string) => Promise<void>
+  onSettings: (id: AgentId) => void
   onQuickTask: (task: 'translate' | 'materials-ja-en' | 'polish' | 'audit') => void
   onClose: () => void
   onResize: (width: number) => void
@@ -50,8 +53,8 @@ interface Props {
 const STATUS_LABEL: Record<AgentStatus, string> = {
   stopped: '停止中',
   starting: '起動中…',
-  setup: '設定待ち',
-  ready: '待機中',
+  setup: '入力確認',
+  ready: '準備完了',
   shell: 'シェル',
   exited: '終了'
 }
@@ -101,7 +104,7 @@ function base(p: string): string {
 }
 
 export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPanel(
-  { open, root, file, state, settings, agents, width, chatLog, onSendMessage, onQuickTask, onClose, onResize, onError },
+  { open, root, file, state, settings, agents, width, chatLog, onSendMessage, onSettings, onQuickTask, onClose, onResize, onError },
   ref
 ) {
   const hostRef = useRef<HTMLDivElement>(null)
@@ -150,7 +153,6 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
     startedRoot.current = root
     // 依頼が先に来て 80×24 で起きていることがあるので、起こした後に大きさを合わせる
     void api.agent.start(term.cols, term.rows).then(() => api.agent.resize(term.cols, term.rows))
-    term.focus()
   }, [open, root])
 
   // 原稿フォルダが変わったら起こし直す
@@ -194,37 +196,32 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
     })
   }
 
+  const openCli = (): void => {
+    setViewMode('cli')
+    setTimeout(() => termRef.current?.focus(), 30)
+  }
+
   const newChat = (): void => {
     setHistoryOpen(false)
-    void api.agent.newChat(...size())
-    termRef.current?.focus()
+    void api.agent.newChat(...size()).catch((e: Error) => onError(e.message))
+    if (viewMode === 'cli') termRef.current?.focus()
   }
 
   const resume = (s: SessionInfo, fork: boolean): void => {
     setHistoryOpen(false)
     void api.agent.resume(s, fork, ...size()).catch((e: Error) => onError(`会話を開けませんでした: ${e.message}`))
-    termRef.current?.focus()
+    openCli()
   }
 
   useImperativeHandle(ref, () => ({
-    focus: () => termRef.current?.focus(),
+    focus: openCli,
     newChat,
     showHistory: loadHistory
   }))
 
   const restart = (): void => {
     void api.agent.restart(...size())
-    termRef.current?.focus()
-  }
-
-  const chooseAgent = (id: AgentId): void => {
-    if (id === 'custom' && !settings?.customCommand) {
-      const cmd = window.prompt('右のパネルで動かすコマンド（例: qwen、aider --model …）', '')
-      if (!cmd?.trim()) return
-      void api.settings.set({ agent: id, customCommand: cmd.trim() })
-      return
-    }
-    void api.settings.set({ agent: id })
+    openCli()
   }
 
   /** 左の縁をつかんで幅を変える */
@@ -243,16 +240,44 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
 
   const current = settings?.agent ?? state.agent
   const info = agents.find((a) => a.id === current)
+  const isLive = ['starting', 'setup', 'ready'].includes(state.status)
+  const savedModel = settings?.models[current] ?? ''
+  const activeModel = isLive ? state.model ?? '' : savedModel
+  const savedEffort = settings?.efforts[current] ?? 'default'
+  const activeEffort = isLive ? state.effort ?? 'default' : savedEffort
+  const activeModelText = modelLabel(info, activeModel)
+  const activeEffortText = effectiveEffortLabel(info, activeModel, activeEffort)
+  const savedModelText = modelLabel(info, savedModel)
+  const savedEffortText = effectiveEffortLabel(info, savedModel, savedEffort)
+  const summaryText = activeModelText ? `${activeModelText} · ${activeEffortText}` : `推論 ${activeEffortText}`
+  const summaryTitle = [
+    `モデル: ${activeModelText || 'CLI 既定'}${activeModel ? '' : '（CLI 既定）'}`,
+    `推論: ${activeEffortText}${activeEffort === 'default' ? '（CLI 既定）' : ''}`,
+    'クリックで変更'
+  ].join(' / ')
+  const launchedModel = state.configuredModel ?? state.model ?? ''
+  const launchedEffort = state.configuredEffort ?? state.effort ?? 'default'
+  const pendingNext = isLive && (launchedModel !== savedModel || launchedEffort !== savedEffort)
+  const sendButtonLabel = state.queued ? `確認して送る（${state.queued}件）` : '入力準備完了'
   const statusText =
     state.status === 'setup' && (state.queued ?? 0) > 0
       ? `送信待ち (${state.queued})`
       : STATUS_LABEL[state.status]
 
-  const submitDraft = (): void => {
+  const [sending, setSending] = useState(false)
+  const submitDraft = async (): Promise<void> => {
     const text = draft.trim()
-    if (!text) return
-    setDraft('')
-    onSendMessage(text)
+    if (!text || sending) return
+    setSending(true)
+    try {
+      await onSendMessage(text)
+      setDraft('')
+      openCli()
+    } catch (e) {
+      onError(String(e))
+    } finally {
+      setSending(false)
+    }
   }
 
   return (
@@ -262,7 +287,8 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
         <select
           className="agent-select"
           value={current}
-          onChange={(e) => chooseAgent(e.target.value as AgentId)}
+          aria-label="エージェントを切り替える"
+          onChange={(e) => onSettings(e.target.value as AgentId)}
           title={info ? `${info.command}${info.available ? '' : '（見つかりません）'}` : ''}
         >
           {agents.map((a) => (
@@ -272,10 +298,16 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
             </option>
           ))}
         </select>
-        <span className={`chip chip-${state.status}`} title={state.sessionId ? `会話 ${state.sessionId}` : ''}>
-          {statusText}
-        </span>
+        {current !== 'custom' && (
+          <button className="effort-button" title={summaryTitle} onClick={() => onSettings(current)}>
+            {summaryText}
+          </button>
+        )}
         <span className="spacer" />
+        <button className="ghost" onClick={() => onSettings(current)}>設定</button>
+        <button className="ghost icon" onClick={onClose} title={`閉じる（${mod('J')}）`}>×</button>
+      </header>
+      <div className="agent-head">
         <div className="mode-switch" role="tablist" aria-label="表示切替">
           <button
             className={viewMode === 'chat' ? 'on' : ''}
@@ -286,32 +318,47 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
           </button>
           <button
             className={viewMode === 'cli' ? 'on' : ''}
-            onClick={() => {
-              setViewMode('cli')
-              setTimeout(() => termRef.current?.focus(), 30)
-            }}
+            onClick={openCli}
             title="エージェントの CLI 端末を表示"
           >
             CLI
           </button>
         </div>
-        <button className="ghost" onClick={newChat} title="新しい会話（⌘⇧N）">
+        <span className={`chip chip-${state.status}`} title={state.sessionId ? `会話 ${state.sessionId}` : ''}>
+          {statusText}
+        </span>
+        <span className="spacer" />
+        <button className="ghost" onClick={newChat} title={`新しい会話（${modShift('N')}）`}>
           新しい会話
         </button>
         <button
           className={historyOpen ? 'ghost on' : 'ghost'}
           onClick={() => (historyOpen ? setHistoryOpen(false) : loadHistory())}
-          title="この文書を扱った過去の会話（⌘⇧H）"
+          title={`この文書を扱った過去の会話（${modShift('H')}）`}
         >
           履歴
         </button>
         <button className="ghost icon" onClick={restart} title="今のエージェントを起こし直す">
           ↻
         </button>
-        <button className="ghost icon" onClick={onClose} title="閉じる（⌘J）">
-          ×
-        </button>
-      </header>
+        {state.canResend && state.status !== 'starting' && state.status !== 'setup' && (
+          <button
+            className="ghost"
+            onClick={() => void api.agent.resend()}
+            title={state.queued ? `未送信の依頼（${state.queued}件）を再送` : '直近の依頼を再送'}
+          >
+            再送
+          </button>
+        )}
+      </div>
+      {pendingNext && (
+        <div className="agent-note effort-pending">
+          <span>
+            次の会話から「{savedModelText ? `${savedModelText} · ${savedEffortText}` : `推論 ${savedEffortText}`}」に変更します。
+          </span>
+          <button onClick={() => onSettings(current)}>変更</button>
+        </div>
+      )}
 
       {historyOpen && (
         <div className="history">
@@ -350,17 +397,45 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
         </div>
       )}
 
-      {state.status === 'setup' && (
+      {info && !info.available && current !== 'custom' ? (
+        <div className="agent-note">
+          <span>{info.label} が見つかりません。使用するエージェントを選んでください。</span>
+          <button onClick={() => onSettings(current)}>設定を開く</button>
+        </div>
+      ) : state.status === 'setup' ? (
+        <div className="agent-note">
+          {viewMode === 'chat' ? (
+            <>
+              <span>
+                {state.setupReason
+                  ? `${state.setupReason} CLI を開いて確認してください。`
+                  : info?.autoDetect
+                    ? '通常は自動で準備が完了します。確認画面が出ている場合は CLI を開いて操作してください。'
+                    : 'CLI を開き、入力欄が表示されたことを確認してください。'}
+              </span>
+              <button onClick={openCli}>CLI を開く</button>
+            </>
+          ) : (
+            <>
+              <span>
+                {state.setupReason
+                  ? `${state.setupReason} 画面を確認し、入力欄が表示されたら「${sendButtonLabel}」を押してください。`
+                  : info?.autoDetect
+                    ? `通常は自動で準備が完了します。手動で進める場合は、入力欄が表示されたら「${sendButtonLabel}」を押してください。`
+                    : `エージェントの入力欄が表示されたら「${sendButtonLabel}」を押してください。`}
+              </span>
+              <button onClick={() => api.agent.flush()}>{sendButtonLabel}</button>
+            </>
+          )}
+        </div>
+      ) : (state.sendError || ((state.status === 'exited' || state.status === 'shell') && (state.queued ?? 0) > 0)) && (
         <div className="agent-note">
           <span>
-            {info?.hooks
-              ? `${info.label} の初回の設定・ログイン・フォルダの信頼を済ませると、待っている依頼を送ります。`
-              : `${info?.label ?? 'エージェント'} が入力を待つ画面になったら「送る」を押してください（起動の合図を受け取れないため）。`}
+            {state.queued
+              ? `未送信の依頼が ${state.queued} 件残っています。「再送」で送信できます。`
+              : '直前の送信が完了しませんでした。「再送」でやり直せます。'}
           </span>
-          {viewMode === 'chat' && (
-            <button onClick={() => setViewMode('cli')}>CLI を開く</button>
-          )}
-          <button onClick={() => api.agent.flush()}>{info?.hooks ? '今すぐ送る' : '送る'}</button>
+          <button onClick={() => void api.agent.resend()}>再送</button>
         </div>
       )}
 
@@ -370,7 +445,7 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
             {chatLog.length === 0 ? (
               <div className="chat-empty">
                 <p>本文の範囲を選んで「英訳」「推敲」を実行すると、やり取りがここに表示されます。</p>
-                <p className="muted">CLI の詳細出力や初回セットアップは右上の「CLI」から切り替えられます。</p>
+                <p className="muted">推論の強さは上の「設定」から変更できます。自由入力への回答は CLI に表示されます。</p>
                 <div className="chat-quick">
                   <button onClick={() => onQuickTask('materials-ja-en')}>材料英訳</button>
                   <button onClick={() => onQuickTask('audit')}>論理監査</button>
@@ -391,6 +466,7 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
           <div className="chat-input">
             <textarea
               rows={2}
+              disabled={sending}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -399,23 +475,23 @@ export const AgentPanel = forwardRef<AgentPanelHandle, Props>(function AgentPane
                   submitDraft()
                 }
               }}
-              placeholder="エージェントにメッセージを送る（⌘Enter で送信）"
+              placeholder={`エージェントにメッセージを送る（${mod('Enter')} で送信）`}
             />
             <div className="chat-input-bar">
-              <button className="ghost" onClick={() => onQuickTask('materials-ja-en')} title="materials-ja-en（⌘⇧M）">
+              <button className="ghost" onClick={() => onQuickTask('materials-ja-en')} title={`materials-ja-en（${modShift('M')}）`}>
                 材料英訳
               </button>
-              <button className="ghost" onClick={() => onQuickTask('audit')} title="manuscript-argument-audit（⌘⇧A）">
+              <button className="ghost" onClick={() => onQuickTask('audit')} title={`manuscript-argument-audit（${modShift('A')}）`}>
                 論理監査
               </button>
-              <button className="ghost" onClick={() => onQuickTask('translate')} title="選択範囲を英訳（⌘⇧E）">
+              <button className="ghost" onClick={() => onQuickTask('translate')} title={`選択範囲を英訳（${modShift('E')}）`}>
                 英訳
               </button>
-              <button className="ghost" onClick={() => onQuickTask('polish')} title="選択範囲を推敲（⌘⇧R）">
+              <button className="ghost" onClick={() => onQuickTask('polish')} title={`選択範囲を推敲（${modShift('R')}）`}>
                 推敲
               </button>
               <span className="spacer" />
-              <button className="primary" onClick={submitDraft} disabled={!draft.trim()}>
+              <button className="primary" onClick={submitDraft} disabled={sending || !draft.trim()}>
                 送信
               </button>
             </div>
